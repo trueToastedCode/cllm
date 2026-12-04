@@ -33,12 +33,13 @@ def make_config(cfg_json, n_layers):
 
 
 @torch.no_grad()
-def reference_logits(hf_dir, ids, n_layers=None, log=print):
+def reference_logits(hf_dir, ids, n_layers=None, log=print, weights=None):
+    """weights: optional tensor source (e.g. tools/cq.CQ to run HF on our decompressed weights)."""
     torch.set_num_threads(os.cpu_count() or 8)
     cj = load_config(hf_dir)
     L = cj["num_hidden_layers"] if n_layers is None else n_layers
     cfg = make_config(cj, L)
-    W = Weights(hf_dir)
+    W = weights if weights is not None else Weights(hf_dir)
     T = len(ids)
     t0 = time.time()
     h = W["model.embed_tokens.weight"][torch.tensor(ids)].float()[None]  # [1, T, D]
