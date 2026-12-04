@@ -1,0 +1,10 @@
+[package]
+name = "cllm-convert"
+description = "Compress model weights (streamed from tools/export_hf.py) into a .cq file"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cllm = { path = "../cllm" }
+half.workspace = true
+serde_json.workspace = true

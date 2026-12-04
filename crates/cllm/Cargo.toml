@@ -1,0 +1,15 @@
+[package]
+name = "cllm"
+description = "Reusable building blocks for model-specific LLM programs on Apple Silicon (Metal)"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+half.workspace = true
+memmap2.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+objc2.workspace = true
+objc2-foundation.workspace = true
+objc2-metal.workspace = true

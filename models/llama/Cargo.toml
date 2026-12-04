@@ -1,0 +1,13 @@
+[package]
+name = "cllm-llama"
+description = "A program that runs exactly one architecture: LLaMA (1/2-style), built on the cllm framework"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "cllm-llama"
+path = "src/main.rs"
+
+[dependencies]
+cllm = { path = "../../crates/cllm" }
+serde_json.workspace = true
