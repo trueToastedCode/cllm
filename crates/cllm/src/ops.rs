@@ -114,13 +114,25 @@ impl Weight {
     }
 }
 
+/// Rows each simdgroup of the `qmv` kernel computes (must match `qmv_r` in kernels.metal).
+pub fn qmv_rows_per_simdgroup(bits: u32, group: u32) -> usize {
+    let wpg = (group * bits / 32) as usize;
+    if wpg <= 8 {
+        4
+    } else if wpg <= 16 {
+        2
+    } else {
+        1
+    }
+}
+
 /// y[y_off..y_off+rows] = W · x
 pub fn matvec(g: &Gpu, c: &mut Cmd, w: &Weight, x: &Buf, y: &Buf, y_off: usize) {
     match w {
-        Weight::Q { buf, rows, cols, cb, sc, w: wo, mv, .. } => c.dispatch(
+        Weight::Q { buf, rows, cols, bits, group, cb, sc, w: wo, mv, .. } => c.dispatch(
             g.pipe(mv),
             &[Arg::Buf(buf, *wo), Arg::Buf(buf, *sc), Arg::Buf(buf, *cb), Arg::Buf(x, 0), Arg::Buf(y, y_off * 4), Arg::U32(*rows as u32), Arg::U32(*cols as u32)],
-            [cdiv(*rows, ROWS_PER_TG), 1, 1],
+            [cdiv(*rows, ROWS_PER_TG * qmv_rows_per_simdgroup(*bits, *group)), 1, 1],
             [TG, 1, 1],
         ),
         Weight::F16 { buf, rows, cols } => c.dispatch(

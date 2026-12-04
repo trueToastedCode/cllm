@@ -21,10 +21,13 @@ inline uint get_code(thread const uint* w, uint j) {
 }
 
 // ------------------------------------------------------------------ compressed mat x vec
-// y[N] = W[N,K] . x[K], W in our format. One simdgroup (32 threads) per output row,
-// 8 rows per threadgroup. Lane l handles groups l, l+32, ...; adjacent lanes read adjacent
-// groups, so a simdgroup streams one contiguous chunk of the row. The codebook lives in
-// threadgroup memory; the group scale is applied once per group to the partial dot product.
+// y[N] = W[N,K] . x[K], W in our format. Each simdgroup (32 threads) computes R rows
+// (R = 4/2/1 depending on words per group, to bound register use); 8 simdgroups per
+// threadgroup. Lane l handles groups l, l+32, ...; every x value it loads is reused for all
+// R rows (x traffic / R). Packed words are loaded as uint4 when possible. The codebook lives
+// in threadgroup memory; the group scale is applied once per group to the partial dot product.
+// Host side must use the same R: see ops::qmv_rows_per_simdgroup.
+template<uint WPG> constexpr uint qmv_r() { return WPG <= 8u ? 4u : (WPG <= 16u ? 2u : 1u); }
 #define QMV_ARGS \
     device const uint*  W  [[buffer(0)]], \
     device const half*  S  [[buffer(1)]], \
@@ -45,29 +48,47 @@ kernel void qmv(QMV_ARGS) {
     threadgroup float lut[NL];
     for (uint i = tid; i < NL; i += TG) lut[i] = float(CB[i]);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint row = tg * (TG / 32u) + sg;
-    if (row >= N) return;
+    constexpr uint R = qmv_r<WPG>();
+    const uint row0 = (tg * (TG / 32u) + sg) * R;
+    if (row0 >= N) return;
     const uint ng = K / G;
-    device const uint* wr = W + (ulong)row * ng * WPG;
-    device const half* sr = S + (ulong)row * ng;
-    float acc = 0.0f;
+    uint rr[R];
+    for (uint r = 0; r < R; r++) rr[r] = min(row0 + r, N - 1u);  // clamp: tail rows discarded
+    float acc[R];
+    for (uint r = 0; r < R; r++) acc[r] = 0.0f;
     for (uint g = lane; g < ng; g += 32u) {
-        uint w[WPG];
-        for (uint i = 0; i < WPG; i++) w[i] = wr[g * WPG + i];
+        uint w[R][WPG];
+        for (uint r = 0; r < R; r++) {
+            device const uint* wr = W + ((ulong)rr[r] * ng + g) * WPG;
+            if (WPG % 4u == 0u) {
+                device const uint4* w4 = (device const uint4*)wr;
+                for (uint i = 0; i < WPG / 4u; i++) {
+                    const uint4 t = w4[i];
+                    w[r][4 * i] = t.x; w[r][4 * i + 1] = t.y; w[r][4 * i + 2] = t.z; w[r][4 * i + 3] = t.w;
+                }
+            } else {
+                for (uint i = 0; i < WPG; i++) w[r][i] = wr[i];
+            }
+        }
         device const float4* xv = (device const float4*)(x + g * G);
-        float part = 0.0f;
+        float part[R];
+        for (uint r = 0; r < R; r++) part[r] = 0.0f;
         #pragma unroll
         for (uint j = 0; j < G; j += 4u) {
             const float4 xx = xv[j >> 2];
-            part += lut[get_code<B>(w, j)]      * xx.x
-                  + lut[get_code<B>(w, j + 1u)] * xx.y
-                  + lut[get_code<B>(w, j + 2u)] * xx.z
-                  + lut[get_code<B>(w, j + 3u)] * xx.w;
+            for (uint r = 0; r < R; r++) {
+                part[r] += lut[get_code<B>(w[r], j)]      * xx.x
+                         + lut[get_code<B>(w[r], j + 1u)] * xx.y
+                         + lut[get_code<B>(w[r], j + 2u)] * xx.z
+                         + lut[get_code<B>(w[r], j + 3u)] * xx.w;
+            }
         }
-        acc += part * float(sr[g]);
+        for (uint r = 0; r < R; r++) acc[r] += part[r] * float(S[(ulong)rr[r] * ng + g]);
     }
-    acc = simd_sum(acc);
-    if (lane == 0) y[row] = acc;
+    for (uint r = 0; r < R; r++) {
+        const float s = simd_sum(acc[r]);
+        if (lane == 0 && row0 + r < N) y[row0 + r] = s;
+    }
 }
 
 // Embedding lookup from a compressed table: decode row tokens[pos] into out[K].
