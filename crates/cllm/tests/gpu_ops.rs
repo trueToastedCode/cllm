@@ -76,6 +76,71 @@ fn qmv_matches_cpu_all_formats() {
 }
 
 #[test]
+fn qmm_batched_matches_cpu() {
+    let gpu = Gpu::new();
+    let mut r = Rng(17);
+    let (rows, cols) = (96, 384);
+    let w = r.vec(rows * cols, 0.05);
+    for n_tok in [2usize, 5, 8, 13, 32] {
+        let x = r.vec(n_tok * cols, 1.0);
+        let xb = gpu.upload(&x);
+        for (bits, group) in [(2u32, 64u32), (3, 64), (4, 32), (4, 64), (4, 128), (5, 64), (6, 64), (8, 64)] {
+            let q = quant::quantize(&w, rows, cols, QParams { bits, group, codebook: Codebook::Km });
+            let dq = q.decode();
+            let wt = Weight::from_qtensor(&gpu, &q);
+            let y = gpu.alloc(n_tok * rows * 4);
+            let mut c = gpu.cmd();
+            ops::matmul(&gpu, &mut c, &wt, &xb, 0, &y, 0, n_tok);
+            c.finish();
+            for t in 0..n_tok {
+                let want = cpu::matvec(&dq, rows, cols, &x[t * cols..(t + 1) * cols]);
+                let e = cpu::rel_err(&y.slice::<f32>()[t * rows..(t + 1) * rows], &want);
+                assert!(e < 1e-5, "qmm b{bits} g{group} T={n_tok} t={t}: {e:e}");
+            }
+        }
+    }
+}
+
+#[test]
+fn super_weights_exact_and_kernels_match() {
+    let gpu = Gpu::new();
+    let mut r = Rng(23);
+    let (rows, cols) = (64, 512);
+    let mut w = r.vec(rows * cols, 0.02);
+    // plant a few "super weights" (100 sigma), two in one row
+    for &(i, v) in &[(5 * cols + 17, 2.4f32), (5 * cols + 300, -1.5), (40 * cols + 3, -2.0), (63 * cols + 511, 1.1)] {
+        w[i] = v;
+    }
+    for bits in [3u32, 4] {
+        let p = QParams { bits, group: 64, codebook: Codebook::Km };
+        let q = quant::quantize_with_outliers(&w, rows, cols, p, 12.0, 1e-3);
+        assert_eq!(q.outliers.len(), 4, "should catch exactly the planted outliers");
+        let dq = q.decode();
+        for &i in &[5 * cols + 17, 5 * cols + 300, 40 * cols + 3, 63 * cols + 511] {
+            assert!((dq[i] - w[i]).abs() < 1e-6, "super weight {i} not exact: {} vs {}", dq[i], w[i]);
+        }
+        let plain = quant::quantize(&w, rows, cols, p);
+        let (with, _) = quant::sqnr(&w, &q);
+        let (without, _) = quant::sqnr(&w, &plain);
+        println!("bits {bits}: SQNR {without:.2} dB -> {with:.2} dB with exceptions");
+        assert!(with > without);
+        let wt = Weight::from_qtensor(&gpu, &q);
+        for n_tok in [1usize, 3] {
+            let x = r.vec(n_tok * cols, 1.0);
+            let (xb, y) = (gpu.upload(&x), gpu.alloc(n_tok * rows * 4));
+            let mut c = gpu.cmd();
+            ops::matmul(&gpu, &mut c, &wt, &xb, 0, &y, 0, n_tok);
+            c.finish();
+            for t in 0..n_tok {
+                let want = cpu::matvec(&dq, rows, cols, &x[t * cols..(t + 1) * cols]);
+                let e = cpu::rel_err(&y.slice::<f32>()[t * rows..(t + 1) * rows], &want);
+                assert!(e < 1e-5, "outlier matmul b{bits} T={n_tok}: {e:e}");
+            }
+        }
+    }
+}
+
+#[test]
 fn embed_q_matches_decode() {
     let gpu = Gpu::new();
     let mut r = Rng(5);
@@ -85,14 +150,15 @@ fn embed_q_matches_decode() {
         let q = quant::quantize(&w, rows, cols, QParams { bits, group: 64, codebook: Codebook::Nf });
         let wt = Weight::from_qtensor(&gpu, &q);
         let tokens = gpu.upload(&[0u32, 37, 49]);
-        for pos in 0..3 {
-            let out = gpu.alloc(cols * 4);
-            let mut c = gpu.cmd();
-            ops::embed(&gpu, &mut c, &wt, &tokens, pos, &out);
-            c.finish();
+        // batched: rows tokens[1], tokens[2] -> out[0], out[1]
+        let out = gpu.alloc(2 * cols * 4);
+        let mut c = gpu.cmd();
+        ops::embed(&gpu, &mut c, &wt, &tokens, 1, 2, &out);
+        c.finish();
+        for t in 0..2 {
             let mut want = vec![0f32; cols];
-            q.decode_row(tokens.slice::<u32>()[pos] as usize, &mut want);
-            assert_eq!(out.slice::<f32>(), &want[..], "embed b{bits} pos {pos}");
+            q.decode_row(tokens.slice::<u32>()[1 + t] as usize, &mut want);
+            assert_eq!(&out.slice::<f32>()[t * cols..(t + 1) * cols], &want[..], "embed b{bits} t {t}");
         }
     }
 }
@@ -124,35 +190,51 @@ fn norm_rope_attention_silu_match_cpu() {
     // rmsnorm
     let x = r.vec(dim, 2.0);
     let g = r.vec(dim, 1.0);
-    let (xb, gw, y) = (gpu.upload(&x), Weight::from_f32(&gpu, &g), gpu.alloc(dim * 4));
+    let x2 = [x.clone(), r.vec(dim, 0.5)].concat(); // two rows
+    let (xb, gw, y) = (gpu.upload(&x2), Weight::from_f32(&gpu, &g), gpu.alloc(2 * dim * 4));
     let mut c = gpu.cmd();
-    ops::rmsnorm(&gpu, &mut c, &xb, &gw, &y, dim, eps);
+    ops::rmsnorm(&gpu, &mut c, &xb, 0, &gw, &y, 0, dim, eps, 2);
     c.finish();
-    assert!(cpu::rel_err(y.slice::<f32>(), &cpu::rmsnorm(&x, &g, eps)) < 1e-6, "rmsnorm");
+    for t in 0..2 {
+        let want = cpu::rmsnorm(&x2[t * dim..(t + 1) * dim], &g, eps);
+        assert!(cpu::rel_err(&y.slice::<f32>()[t * dim..(t + 1) * dim], &want) < 1e-6, "rmsnorm row {t}");
+    }
 
-    // rope + cache + attention over several positions
+    // rope + cache + attention: positions 0..ctx processed in uneven batches (1, 3, 5, ...)
     let ctx = 37;
     let (kc, vc) = (gpu.alloc(ctx * dim * 2), gpu.alloc(ctx * dim * 2));
-    let (qb, kb, vb, out) = (gpu.alloc(dim * 4), gpu.alloc(dim * 4), gpu.alloc(dim * 4), gpu.alloc(dim * 4));
+    let (qb, kb, vb, out) = (gpu.alloc(8 * dim * 4), gpu.alloc(8 * dim * 4), gpu.alloc(8 * dim * 4), gpu.alloc(8 * dim * 4));
     let (mut keys, mut vals) = (Vec::new(), Vec::new());
-    for pos in 0..ctx {
-        let (mut q, mut k, v) = (r.vec(dim, 1.0), r.vec(dim, 1.0), r.vec(dim, 1.0));
-        qb.slice_mut::<f32>().copy_from_slice(&q);
-        kb.slice_mut::<f32>().copy_from_slice(&k);
-        vb.slice_mut::<f32>().copy_from_slice(&v);
+    let mut pos0 = 0;
+    let mut n = 1;
+    while pos0 < ctx {
+        let nt = n.min(ctx - pos0).min(8);
+        let (mut q, mut k, v) = (r.vec(nt * dim, 1.0), r.vec(nt * dim, 1.0), r.vec(nt * dim, 1.0));
+        qb.slice_mut::<f32>()[..nt * dim].copy_from_slice(&q);
+        kb.slice_mut::<f32>()[..nt * dim].copy_from_slice(&k);
+        vb.slice_mut::<f32>()[..nt * dim].copy_from_slice(&v);
         let mut c = gpu.cmd();
-        ops::rope_cache(&gpu, &mut c, &qb, &kb, &vb, &kc, &vc, pos, n_heads, hd, 10000.0);
-        ops::attention(&gpu, &mut c, &qb, &kc, &vc, &out, pos + 1, n_heads, hd);
+        ops::rope_cache(&gpu, &mut c, &qb, &kb, &vb, &kc, &vc, pos0, nt, n_heads, hd, 10000.0);
+        ops::attention(&gpu, &mut c, &qb, &kc, &vc, &out, pos0, nt, n_heads, hd);
         c.finish();
-        cpu::rope(&mut q, pos, n_heads, hd, 10000.0);
-        cpu::rope(&mut k, pos, n_heads, hd, 10000.0);
-        assert!(cpu::rel_err(qb.slice::<f32>(), &q) < 1e-5, "rope q pos {pos}");
-        // the cache is half precision: compare against half-rounded k, v
-        keys.push(k.iter().map(|&a| f16::from_f32(a).to_f32()).collect::<Vec<_>>());
-        vals.push(v.iter().map(|&a| f16::from_f32(a).to_f32()).collect::<Vec<_>>());
-        let want = cpu::attention(&q, &keys, &vals, n_heads, hd);
-        let e = cpu::rel_err(out.slice::<f32>(), &want);
-        assert!(e < 1e-4, "attention pos {pos}: {e:e}");
+        for t in 0..nt {
+            let pos = pos0 + t;
+            let qs = &mut q[t * dim..(t + 1) * dim];
+            cpu::rope(qs, pos, n_heads, hd, 10000.0);
+            cpu::rope(&mut k[t * dim..(t + 1) * dim], pos, n_heads, hd, 10000.0);
+            assert!(cpu::rel_err(&qb.slice::<f32>()[t * dim..(t + 1) * dim], qs) < 1e-5, "rope q pos {pos}");
+            // the cache is half precision: compare against half-rounded k, v
+            keys.push(k[t * dim..(t + 1) * dim].iter().map(|&a| f16::from_f32(a).to_f32()).collect::<Vec<_>>());
+            vals.push(v[t * dim..(t + 1) * dim].iter().map(|&a| f16::from_f32(a).to_f32()).collect::<Vec<_>>());
+        }
+        for t in 0..nt {
+            // token t may only see positions <= pos0 + t (causal)
+            let want = cpu::attention(&q[t * dim..(t + 1) * dim], &keys[..pos0 + t + 1], &vals[..pos0 + t + 1], n_heads, hd);
+            let e = cpu::rel_err(&out.slice::<f32>()[t * dim..(t + 1) * dim], &want);
+            assert!(e < 1e-4, "attention pos {}: {e:e}", pos0 + t);
+        }
+        pos0 += nt;
+        n += 2;
     }
 
     // silu_mul + add

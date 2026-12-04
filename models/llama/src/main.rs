@@ -118,7 +118,7 @@ impl Llama {
             })
             .collect();
         let (embed, norm, head) = (w("model.embed_tokens.weight"), w("model.norm.weight"), w("lm_head.weight"));
-        let f = |n: usize| gpu.alloc(n * 4);
+        let f = |n: usize| gpu.alloc(n * 4 * BATCH);
         let a = Acts { x: f(cfg.dim), xb: f(cfg.dim), q: f(cfg.dim), k: f(cfg.dim), v: f(cfg.dim), att: f(cfg.dim), ao: f(cfg.dim), hb: f(cfg.ffn), hb2: f(cfg.ffn) };
         let kc = (0..cfg.n_layers).map(|_| gpu.alloc(ctx * cfg.dim * 2)).collect();
         let vc = (0..cfg.n_layers).map(|_| gpu.alloc(ctx * cfg.dim * 2)).collect();
@@ -141,33 +141,41 @@ impl Llama {
         self.tokens.slice_mut::<u32>()[pos] = id;
     }
 
-    /// Record the full forward pass for the token at `pos` (its id must already be in `tokens`).
-    /// If `logits` is given, the final norm + lm_head write there (at element offset).
-    fn encode(&self, c: &mut Cmd, pos: usize, logits: Option<(&Buf, usize)>) {
+    /// Record the forward pass for tokens at positions pos0..pos0+n (ids already in `tokens`,
+    /// n <= BATCH). Logits: none, last token only, or all n tokens (row-major) into a buffer.
+    fn encode(&self, c: &mut Cmd, pos0: usize, n: usize, logits: Logits) {
         let (g, cf, a) = (&self.gpu, &self.cfg, &self.a);
-        assert!(pos < self.ctx, "position {pos} exceeds context {}", self.ctx);
-        ops::embed(g, c, &self.embed, &self.tokens, pos, &a.x);
+        let (d, f) = (cf.dim, cf.ffn);
+        assert!(n >= 1 && n <= BATCH && pos0 + n <= self.ctx, "positions {pos0}+{n} exceed context {}", self.ctx);
+        ops::embed(g, c, &self.embed, &self.tokens, pos0, n, &a.x);
         for (l, ly) in self.layers.iter().enumerate() {
             // attention block
-            ops::rmsnorm(g, c, &a.x, &ly.attn_norm, &a.xb, cf.dim, cf.eps);
-            ops::matvec(g, c, &ly.wq, &a.xb, &a.q, 0);
-            ops::matvec(g, c, &ly.wk, &a.xb, &a.k, 0);
-            ops::matvec(g, c, &ly.wv, &a.xb, &a.v, 0);
-            ops::rope_cache(g, c, &a.q, &a.k, &a.v, &self.kc[l], &self.vc[l], pos, cf.n_heads, cf.hd, cf.theta);
-            ops::attention(g, c, &a.q, &self.kc[l], &self.vc[l], &a.att, pos + 1, cf.n_heads, cf.hd);
-            ops::matvec(g, c, &ly.wo, &a.att, &a.ao, 0);
-            ops::add(g, c, &a.x, &a.ao, cf.dim);
+            ops::rmsnorm(g, c, &a.x, 0, &ly.attn_norm, &a.xb, 0, d, cf.eps, n);
+            ops::matmul(g, c, &ly.wq, &a.xb, 0, &a.q, 0, n);
+            ops::matmul(g, c, &ly.wk, &a.xb, 0, &a.k, 0, n);
+            ops::matmul(g, c, &ly.wv, &a.xb, 0, &a.v, 0, n);
+            ops::rope_cache(g, c, &a.q, &a.k, &a.v, &self.kc[l], &self.vc[l], pos0, n, cf.n_heads, cf.hd, cf.theta);
+            ops::attention(g, c, &a.q, &self.kc[l], &self.vc[l], &a.att, pos0, n, cf.n_heads, cf.hd);
+            ops::matmul(g, c, &ly.wo, &a.att, 0, &a.ao, 0, n);
+            ops::add(g, c, &a.x, &a.ao, n * d);
             // feed-forward block (SwiGLU)
-            ops::rmsnorm(g, c, &a.x, &ly.ffn_norm, &a.xb, cf.dim, cf.eps);
-            ops::matvec(g, c, &ly.gate, &a.xb, &a.hb, 0);
-            ops::matvec(g, c, &ly.up, &a.xb, &a.hb2, 0);
-            ops::silu_mul(g, c, &a.hb, &a.hb2, cf.ffn);
-            ops::matvec(g, c, &ly.down, &a.hb, &a.ao, 0);
-            ops::add(g, c, &a.x, &a.ao, cf.dim);
+            ops::rmsnorm(g, c, &a.x, 0, &ly.ffn_norm, &a.xb, 0, d, cf.eps, n);
+            ops::matmul(g, c, &ly.gate, &a.xb, 0, &a.hb, 0, n);
+            ops::matmul(g, c, &ly.up, &a.xb, 0, &a.hb2, 0, n);
+            ops::silu_mul(g, c, &a.hb, &a.hb2, n * f);
+            ops::matmul(g, c, &ly.down, &a.hb, 0, &a.ao, 0, n);
+            ops::add(g, c, &a.x, &a.ao, n * d);
         }
-        if let Some((buf, off)) = logits {
-            ops::rmsnorm(g, c, &a.x, &self.norm, &a.xb, cf.dim, cf.eps);
-            ops::matvec(g, c, &self.head, &a.xb, buf, off);
+        match logits {
+            Logits::None => {}
+            Logits::Last(buf) => {
+                ops::rmsnorm(g, c, &a.x, (n - 1) * d, &self.norm, &a.xb, 0, d, cf.eps, 1);
+                ops::matmul(g, c, &self.head, &a.xb, 0, buf, 0, 1);
+            }
+            Logits::All(buf, off) => {
+                ops::rmsnorm(g, c, &a.x, 0, &self.norm, &a.xb, 0, d, cf.eps, n);
+                ops::matmul(g, c, &self.head, &a.xb, 0, buf, off, n);
+            }
         }
     }
 
@@ -175,25 +183,35 @@ impl Llama {
     fn step(&self, pos: usize) -> (f64, f64) {
         let t = Instant::now();
         let mut c = self.gpu.cmd();
-        self.encode(&mut c, pos, Some((&self.logits, 0)));
+        self.encode(&mut c, pos, 1, Logits::Last(&self.logits));
         let gs = c.finish();
         (t.elapsed().as_secs_f64(), gs)
     }
 
-    /// Process prompt tokens [0, n) in one command buffer; logits of the last one.
+    /// Process prompt tokens in batches of BATCH; logits of the last one.
     fn prefill(&self, ids: &[u32]) -> (f64, f64) {
         for (i, &t) in ids.iter().enumerate() {
             self.set_token(i, t);
         }
         let t = Instant::now();
         let mut c = self.gpu.cmd();
-        for pos in 0..ids.len() {
-            let last = pos + 1 == ids.len();
-            self.encode(&mut c, pos, if last { Some((&self.logits, 0)) } else { None });
+        for pos0 in (0..ids.len()).step_by(BATCH) {
+            let n = BATCH.min(ids.len() - pos0);
+            let last = pos0 + n == ids.len();
+            self.encode(&mut c, pos0, n, if last { Logits::Last(&self.logits) } else { Logits::None });
         }
         let gs = c.finish();
         (t.elapsed().as_secs_f64(), gs)
     }
+}
+
+/// Max tokens per forward call (activation buffers are sized for this).
+const BATCH: usize = 32;
+
+enum Logits<'a> {
+    None,
+    Last(&'a Buf),
+    All(&'a Buf, usize),
 }
 
 // --------------------------------------------------------------------------------- commands
@@ -372,7 +390,8 @@ fn cmd_eval(a: &Args) {
     let ids = read_tokens(a);
     let m = Llama::load(&a.req("model", "m"), ids.len().max(16));
     let v = m.cfg.vocab;
-    let chunk = 16;
+    // --batch 1 forces the token-by-token (decode) path; default uses batched prefill kernels
+    let chunk: usize = a.num("batch", "batch", BATCH).clamp(1, BATCH);
     let lbuf = m.gpu.alloc(chunk * v * 4);
     for (i, &t) in ids.iter().enumerate() {
         m.set_token(i, t);
@@ -380,13 +399,11 @@ fn cmd_eval(a: &Args) {
     let t = Instant::now();
     let mut out: Vec<f32> = Vec::with_capacity(ids.len() * v);
     for start in (0..ids.len()).step_by(chunk) {
-        let end = (start + chunk).min(ids.len());
+        let n = chunk.min(ids.len() - start);
         let mut c = m.gpu.cmd();
-        for pos in start..end {
-            m.encode(&mut c, pos, Some((&lbuf, (pos - start) * v)));
-        }
+        m.encode(&mut c, start, n, Logits::All(&lbuf, 0));
         c.finish();
-        out.extend_from_slice(&lbuf.slice::<f32>()[..(end - start) * v]);
+        out.extend_from_slice(&lbuf.slice::<f32>()[..n * v]);
     }
     let s = t.elapsed().as_secs_f64();
     let path = a.req("out", "o");
@@ -417,6 +434,42 @@ fn cmd_info(a: &Args) {
     println!("gpu       {}", Gpu::new().info());
 }
 
+/// GPU kernels vs CPU decode on the REAL tensors of this file (first and last rows of each
+/// weight kind, decode path and batched prefill path).
+fn cmd_check(a: &Args) {
+    let m = Llama::load(&a.req("model", "m"), 64);
+    let g = &m.gpu;
+    let names = ["model.layers.0.self_attn.q_proj.weight", "model.layers.0.mlp.gate_proj.weight", "model.layers.0.mlp.down_proj.weight", "lm_head.weight"];
+    let ws = [&m.layers[0].wq, &m.layers[0].gate, &m.layers[0].down, &m.head];
+    let mut ok = true;
+    for (name, w) in names.iter().zip(ws) {
+        let (rows, cols) = w.shape();
+        let n_tok = 5;
+        let x: Vec<f32> = (0..n_tok * cols).map(|i| (i * 7919 % 1000) as f32 / 500.0 - 1.0).collect();
+        let (xb, y) = (g.upload(&x), g.alloc(n_tok * rows * 4));
+        for (nt, label) in [(1usize, "decode"), (n_tok, "batched")] {
+            let mut c = g.cmd();
+            ops::matmul(g, &mut c, w, &xb, 0, &y, 0, nt);
+            c.finish();
+            let mut worst = 0f64;
+            for (r0, r1) in [(0usize, 64usize), (rows - 64, rows)] {
+                let dq = m.mf.decode_rows(name, r0, r1);
+                for t in 0..nt {
+                    let want = cllm::cpu::matvec(&dq, r1 - r0, cols, &x[t * cols..(t + 1) * cols]);
+                    worst = worst.max(cllm::cpu::rel_err(&y.slice::<f32>()[t * rows + r0..t * rows + r1], &want));
+                }
+            }
+            let pass = worst < 1e-4;
+            ok &= pass;
+            println!("{:<44} {:>6} {:<8} rel err {worst:.2e}  {}", name, w.kind(), label, if pass { "ok" } else { "FAIL" });
+        }
+    }
+    println!("{}", if ok { "check: all kernels match the CPU decode of this file" } else { "check: MISMATCH" });
+    if !ok {
+        std::process::exit(1);
+    }
+}
+
 fn cmd_tokenize(a: &Args) {
     let mf = ModelFile::open(&a.req("model", "m")).unwrap_or_else(|e| die(&e));
     let tok = Tokenizer::from_json(&mf.index.tokenizer).unwrap_or_else(|e| die(&e));
@@ -432,6 +485,7 @@ fn main() {
         "eval" => cmd_eval(&a),
         "info" => cmd_info(&a),
         "tokenize" => cmd_tokenize(&a),
+        "check" => cmd_check(&a),
         _ => {
             eprintln!("usage: cllm-llama <run|bench|eval|info|tokenize> -m MODEL.cq [options]\n  see the header of models/llama/src/main.rs");
             std::process::exit(2)

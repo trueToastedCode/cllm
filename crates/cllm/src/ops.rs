@@ -8,6 +8,7 @@ use half::f16;
 
 const TG: usize = 256;
 const ROWS_PER_TG: usize = TG / 32;
+const QMM_TB: usize = 8; // tokens per block in the qmm kernel (QMM_TB in kernels.metal)
 pub const MAX_CTX: usize = 4096;
 
 fn cdiv(a: usize, b: usize) -> usize {
@@ -16,7 +17,22 @@ fn cdiv(a: usize, b: usize) -> usize {
 
 /// A weight tensor resident on the GPU (usually a zero-copy view into the model file).
 pub enum Weight {
-    Q { buf: Buf, rows: usize, cols: usize, bits: u32, group: u32, cb: usize, sc: usize, w: usize, nbytes: usize, mv: String, emb: String },
+    Q {
+        buf: Buf,
+        rows: usize,
+        cols: usize,
+        bits: u32,
+        group: u32,
+        cb: usize,
+        sc: usize,
+        w: usize,
+        nbytes: usize,
+        mv: String,
+        mm: String,
+        emb: String,
+        /// sparse exact corrections: (n_runs, runs offset, cols offset, vals offset)
+        outl: (usize, usize, usize, usize),
+    },
     F16 { buf: Buf, rows: usize, cols: usize },
     F32 { buf: Buf, len: usize },
 }
@@ -42,7 +58,9 @@ impl Weight {
                     w: q.words_off as usize,
                     nbytes: e.nbytes as usize,
                     mv: format!("qmv_b{}_g{}", q.bits, q.group),
+                    mm: format!("qmm_b{}_g{}", q.bits, q.group),
                     emb: format!("embed_q_b{}_g{}", q.bits, q.group),
+                    outl: (q.n_runs as usize, q.runs_off as usize, q.ocols_off as usize, q.ovals_off as usize),
                     buf,
                 }
             }
@@ -62,15 +80,7 @@ impl Weight {
             offset: 0,
             nbytes: bytes.len() as u64,
             padded: bytes.len() as u64,
-            q: Some(crate::format::QMeta {
-                bits: t.p.bits,
-                group: t.p.group,
-                codebook: t.p.codebook,
-                cb_off: offs[0],
-                scales_off: offs[1],
-                words_off: offs[2],
-                sqnr_db: 0.0,
-            }),
+            q: Some(crate::format::q_meta(t, &offs, 0.0)),
         };
         Self::from_entry(buf, &e)
     }
@@ -126,70 +136,110 @@ pub fn qmv_rows_per_simdgroup(bits: u32, group: u32) -> usize {
     }
 }
 
-/// y[y_off..y_off+rows] = W · x
-pub fn matvec(g: &Gpu, c: &mut Cmd, w: &Weight, x: &Buf, y: &Buf, y_off: usize) {
+/// y[t, :] = W · x[t, :] for `n_tok` tokens (row-major activations).
+/// `x_off` / `y_off` are element offsets into the buffers. One token -> the mat×vec kernel
+/// (decode); several -> the mat×mat kernel, which reads each weight once per 8 tokens (prefill).
+#[allow(clippy::too_many_arguments)]
+pub fn matmul(g: &Gpu, c: &mut Cmd, w: &Weight, x: &Buf, x_off: usize, y: &Buf, y_off: usize, n_tok: usize) {
     match w {
-        Weight::Q { buf, rows, cols, bits, group, cb, sc, w: wo, mv, .. } => c.dispatch(
-            g.pipe(mv),
-            &[Arg::Buf(buf, *wo), Arg::Buf(buf, *sc), Arg::Buf(buf, *cb), Arg::Buf(x, 0), Arg::Buf(y, y_off * 4), Arg::U32(*rows as u32), Arg::U32(*cols as u32)],
-            [cdiv(*rows, ROWS_PER_TG * qmv_rows_per_simdgroup(*bits, *group)), 1, 1],
-            [TG, 1, 1],
-        ),
-        Weight::F16 { buf, rows, cols } => c.dispatch(
-            g.pipe("mv_f16"),
-            &[Arg::Buf(buf, 0), Arg::Buf(x, 0), Arg::Buf(y, y_off * 4), Arg::U32(*rows as u32), Arg::U32(*cols as u32)],
-            [cdiv(*rows, ROWS_PER_TG), 1, 1],
-            [TG, 1, 1],
-        ),
-        Weight::F32 { .. } => panic!("matvec on a 1-D tensor"),
+        Weight::Q { buf, rows, cols, bits, group, cb, sc, w: wo, mv, mm, outl, .. } => {
+            let rpt = ROWS_PER_TG * qmv_rows_per_simdgroup(*bits, *group);
+            let mut args = vec![Arg::Buf(buf, *wo), Arg::Buf(buf, *sc), Arg::Buf(buf, *cb), Arg::Buf(x, x_off * 4), Arg::Buf(y, y_off * 4), Arg::U32(*rows as u32), Arg::U32(*cols as u32)];
+            if n_tok == 1 {
+                c.dispatch(g.pipe(mv), &args, [cdiv(*rows, rpt), 1, 1], [TG, 1, 1]);
+            } else {
+                args.push(Arg::U32(n_tok as u32));
+                c.dispatch(g.pipe(mm), &args, [cdiv(*rows, rpt), cdiv(n_tok, QMM_TB), 1], [TG, 1, 1]);
+            }
+            let (n_runs, ro, co, vo) = *outl;
+            if n_runs > 0 {
+                // y[t, row] += sum over this row's exceptions of delta * x[t, col]
+                c.dispatch(
+                    g.pipe("outlier_add"),
+                    &[
+                        Arg::Buf(buf, ro), Arg::Buf(buf, co), Arg::Buf(buf, vo), Arg::Buf(x, x_off * 4), Arg::Buf(y, y_off * 4),
+                        Arg::U32(*rows as u32), Arg::U32(*cols as u32), Arg::U32(n_runs as u32), Arg::U32(n_tok as u32),
+                    ],
+                    [cdiv(n_runs * n_tok, 64), 1, 1],
+                    [64, 1, 1],
+                );
+            }
+        }
+        Weight::F16 { buf, rows, cols } => {
+            for t in 0..n_tok {
+                c.dispatch(
+                    g.pipe("mv_f16"),
+                    &[Arg::Buf(buf, 0), Arg::Buf(x, (x_off + t * cols) * 4), Arg::Buf(y, (y_off + t * rows) * 4), Arg::U32(*rows as u32), Arg::U32(*cols as u32)],
+                    [cdiv(*rows, ROWS_PER_TG), 1, 1],
+                    [TG, 1, 1],
+                );
+            }
+        }
+        Weight::F32 { .. } => panic!("matmul on a 1-D tensor"),
     }
 }
 
-/// out = embedding row tokens[pos]
-pub fn embed(g: &Gpu, c: &mut Cmd, w: &Weight, tokens: &Buf, pos: usize, out: &Buf) {
+/// Single-token convenience: y[y_off..] = W · x
+pub fn matvec(g: &Gpu, c: &mut Cmd, w: &Weight, x: &Buf, y: &Buf, y_off: usize) {
+    matmul(g, c, w, x, 0, y, y_off, 1)
+}
+
+/// out[t, :] = embedding row tokens[pos0 + t], t < n_tok
+pub fn embed(g: &Gpu, c: &mut Cmd, w: &Weight, tokens: &Buf, pos0: usize, n_tok: usize, out: &Buf) {
     match w {
         Weight::Q { buf, cols, group, cb, sc, w: wo, emb, .. } => {
             let ng = cols / *group as usize;
             c.dispatch(
                 g.pipe(emb),
-                &[Arg::Buf(buf, *wo), Arg::Buf(buf, *sc), Arg::Buf(buf, *cb), Arg::Buf(tokens, 0), Arg::Buf(out, 0), Arg::U32(*cols as u32), Arg::U32(pos as u32)],
-                [cdiv(ng, 64), 1, 1],
+                &[Arg::Buf(buf, *wo), Arg::Buf(buf, *sc), Arg::Buf(buf, *cb), Arg::Buf(tokens, 0), Arg::Buf(out, 0), Arg::U32(*cols as u32), Arg::U32(pos0 as u32)],
+                [cdiv(ng, 64), n_tok, 1],
                 [64, 1, 1],
             )
         }
         Weight::F16 { buf, cols, .. } => c.dispatch(
             g.pipe("embed_f16"),
-            &[Arg::Buf(buf, 0), Arg::Buf(tokens, 0), Arg::Buf(out, 0), Arg::U32(*cols as u32), Arg::U32(pos as u32)],
-            [cdiv(*cols, TG), 1, 1],
+            &[Arg::Buf(buf, 0), Arg::Buf(tokens, 0), Arg::Buf(out, 0), Arg::U32(*cols as u32), Arg::U32(pos0 as u32)],
+            [cdiv(*cols, TG), n_tok, 1],
             [TG, 1, 1],
         ),
         Weight::F32 { .. } => panic!("embed from 1-D tensor"),
     }
 }
 
-pub fn rmsnorm(g: &Gpu, c: &mut Cmd, x: &Buf, w: &Weight, y: &Buf, n: usize, eps: f32) {
-    c.dispatch(g.pipe("rmsnorm"), &[Arg::Buf(x, 0), Arg::Buf(w.buf(), 0), Arg::Buf(y, 0), Arg::U32(n as u32), Arg::F32(eps)], [1, 1, 1], [TG, 1, 1]);
+/// RMSNorm of `n_tok` rows of length n (element offsets x_off / y_off).
+#[allow(clippy::too_many_arguments)]
+pub fn rmsnorm(g: &Gpu, c: &mut Cmd, x: &Buf, x_off: usize, w: &Weight, y: &Buf, y_off: usize, n: usize, eps: f32, n_tok: usize) {
+    c.dispatch(
+        g.pipe("rmsnorm"),
+        &[Arg::Buf(x, x_off * 4), Arg::Buf(w.buf(), 0), Arg::Buf(y, y_off * 4), Arg::U32(n as u32), Arg::F32(eps)],
+        [n_tok, 1, 1],
+        [TG, 1, 1],
+    );
 }
 
-/// RoPE on q (in place) and k, then write k, v into the KV cache at `pos`.
+/// RoPE on q (in place) and k for tokens at positions pos0.., then write k, v into the KV cache.
 #[allow(clippy::too_many_arguments)]
-pub fn rope_cache(g: &Gpu, c: &mut Cmd, q: &Buf, k: &Buf, v: &Buf, kc: &Buf, vc: &Buf, pos: usize, n_heads: usize, hd: usize, theta: f32) {
-    let n = n_heads * hd / 2;
+pub fn rope_cache(g: &Gpu, c: &mut Cmd, q: &Buf, k: &Buf, v: &Buf, kc: &Buf, vc: &Buf, pos0: usize, n_tok: usize, n_heads: usize, hd: usize, theta: f32) {
+    let n = n_tok * n_heads * hd / 2;
     c.dispatch(
         g.pipe("rope_cache"),
-        &[Arg::Buf(q, 0), Arg::Buf(k, 0), Arg::Buf(v, 0), Arg::Buf(kc, 0), Arg::Buf(vc, 0), Arg::U32(pos as u32), Arg::U32(n_heads as u32), Arg::U32(hd as u32), Arg::F32(theta)],
+        &[
+            Arg::Buf(q, 0), Arg::Buf(k, 0), Arg::Buf(v, 0), Arg::Buf(kc, 0), Arg::Buf(vc, 0),
+            Arg::U32(pos0 as u32), Arg::U32(n_heads as u32), Arg::U32(hd as u32), Arg::F32(theta), Arg::U32(n_tok as u32),
+        ],
         [cdiv(n, TG), 1, 1],
         [TG, 1, 1],
     );
 }
 
+/// Causal attention for tokens at positions pos0..pos0+n_tok over the KV cache.
 #[allow(clippy::too_many_arguments)]
-pub fn attention(g: &Gpu, c: &mut Cmd, q: &Buf, kc: &Buf, vc: &Buf, out: &Buf, n_pos: usize, n_heads: usize, hd: usize) {
-    assert!(n_pos <= MAX_CTX, "context {n_pos} > MAX_CTX {MAX_CTX}");
+pub fn attention(g: &Gpu, c: &mut Cmd, q: &Buf, kc: &Buf, vc: &Buf, out: &Buf, pos0: usize, n_tok: usize, n_heads: usize, hd: usize) {
+    assert!(pos0 + n_tok <= MAX_CTX, "context {} > MAX_CTX {MAX_CTX}", pos0 + n_tok);
     c.dispatch(
         g.pipe("attention"),
-        &[Arg::Buf(q, 0), Arg::Buf(kc, 0), Arg::Buf(vc, 0), Arg::Buf(out, 0), Arg::U32(n_pos as u32), Arg::U32(n_heads as u32), Arg::U32(hd as u32)],
-        [n_heads, 1, 1],
+        &[Arg::Buf(q, 0), Arg::Buf(kc, 0), Arg::Buf(vc, 0), Arg::Buf(out, 0), Arg::U32(pos0 as u32), Arg::U32(n_heads as u32), Arg::U32(hd as u32)],
+        [n_heads, n_tok, 1],
         [TG, 1, 1],
     );
 }

@@ -46,6 +46,13 @@ class CQ:
             bitarr = ((w[..., None] >> shifts) & 1).astype(np.uint8)            # [r, ng, wpg, 32]
             codes = bitarr.reshape(len(w), ng, group, bits).astype(np.uint32) @ weights  # LSB-first stream
             out[r0:r0 + 512] = (scales[r0:r0 + 512, :, None] * levels[codes]).reshape(len(w), cols)
+        n_out, n_runs = q.get("n_outliers", 0), q.get("n_runs", 0)
+        if n_out:  # sparse exact corrections ("super weights")
+            runs = np.frombuffer(b[q["runs_off"]: q["runs_off"] + n_runs * 12], np.uint32).reshape(n_runs, 3)
+            ocols = np.frombuffer(b[q["ocols_off"]: q["ocols_off"] + n_out * 4], np.uint32)
+            ovals = np.frombuffer(b[q["ovals_off"]: q["ovals_off"] + n_out * 4], np.float32)
+            rows_of = np.repeat(runs[:, 0], runs[:, 2] - runs[:, 1])
+            np.add.at(out, (rows_of, ocols), ovals)
         return out
 
     def __getitem__(self, name):

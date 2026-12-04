@@ -50,6 +50,47 @@ pub struct QParams {
     pub codebook: Codebook,
 }
 
+/// Sparse exceptions ("super weights"): a few extreme weights stored exactly, as a correction
+/// added on top of the dense quantised value. Sorted by row; `runs` holds [row, start, end)
+/// triples into `cols`/`vals` so a GPU thread can own one row (no atomics).
+#[derive(Default, Clone)]
+pub struct Outliers {
+    pub runs: Vec<u32>,
+    pub cols: Vec<u32>,
+    pub vals: Vec<f32>,
+}
+
+impl Outliers {
+    pub fn n_runs(&self) -> usize {
+        self.runs.len() / 3
+    }
+    pub fn len(&self) -> usize {
+        self.cols.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.cols.is_empty()
+    }
+    /// Add this row's corrections to a decoded row.
+    pub fn apply_row(runs: &[u32], cols: &[u32], vals: &[f32], r: usize, out: &mut [f32]) {
+        let n = runs.len() / 3;
+        let (mut lo, mut hi) = (0usize, n);
+        while lo < hi {
+            let m = (lo + hi) / 2;
+            if (runs[3 * m] as usize) < r {
+                lo = m + 1
+            } else {
+                hi = m
+            }
+        }
+        let i = lo;
+        if i < n && runs[3 * i] as usize == r {
+            for e in runs[3 * i + 1] as usize..runs[3 * i + 2] as usize {
+                out[cols[e] as usize] += vals[e];
+            }
+        }
+    }
+}
+
 /// A quantised 2-D tensor held in memory (encoder output, test input).
 pub struct QTensor {
     pub rows: usize,
@@ -58,6 +99,7 @@ pub struct QTensor {
     pub levels: Vec<f16>,
     pub scales: Vec<f16>,
     pub words: Vec<u32>,
+    pub outliers: Outliers,
 }
 
 impl QTensor {
@@ -68,7 +110,8 @@ impl QTensor {
         (self.p.group * self.p.bits / 32) as usize
     }
     pub fn stored_bits(&self) -> u64 {
-        (self.levels.len() * 16 + self.scales.len() * 16 + self.words.len() * 32) as u64
+        let o = &self.outliers;
+        (self.levels.len() * 16 + self.scales.len() * 16 + self.words.len() * 32 + (o.runs.len() + o.cols.len() + o.vals.len()) * 32) as u64
     }
     pub fn bits_per_weight(&self) -> f64 {
         self.stored_bits() as f64 / (self.rows * self.cols) as f64
@@ -83,6 +126,8 @@ impl QTensor {
             self.p.group as usize,
             out,
         );
+        let o = &self.outliers;
+        Outliers::apply_row(&o.runs, &o.cols, &o.vals, r, out);
     }
     pub fn decode(&self) -> Vec<f32> {
         let mut out = vec![0f32; self.rows * self.cols];
@@ -299,7 +344,49 @@ pub fn quantize(w: &[f32], rows: usize, cols: usize, p: QParams) -> QTensor {
                 pack(&codes, p.bits, &mut wd[gi * wpg..(gi + 1) * wpg]);
             }
         });
-    QTensor { rows, cols, p, levels, scales, words }
+    QTensor { rows, cols, p, levels, scales, words, outliers: Outliers::default() }
+}
+
+/// Like [`quantize`], but weights with |w| > `sigma` × RMS(tensor) are pulled out first
+/// (so they no longer inflate their group's scale) and stored exactly as sparse corrections
+/// (at most `max_frac` of all weights, largest first). `sigma <= 0` disables this.
+pub fn quantize_with_outliers(w: &[f32], rows: usize, cols: usize, p: QParams, sigma: f32, max_frac: f64) -> QTensor {
+    if sigma <= 0.0 {
+        return quantize(w, rows, cols, p);
+    }
+    let rms = (w.par_iter().map(|&v| v as f64 * v as f64).sum::<f64>() / w.len() as f64).sqrt() as f32;
+    let thr = sigma * rms;
+    let mut picks: Vec<usize> = w.par_iter().enumerate().filter(|(_, v)| v.abs() > thr).map(|(i, _)| i).collect();
+    let cap = ((w.len() as f64 * max_frac) as usize).max(16);
+    if picks.len() > cap {
+        picks.sort_by(|&a, &b| w[b].abs().partial_cmp(&w[a].abs()).unwrap());
+        picks.truncate(cap);
+    }
+    picks.sort_unstable();
+    let mut w2 = w.to_vec();
+    for &i in &picks {
+        w2[i] = 0.0;
+    }
+    let mut q = quantize(&w2, rows, cols, p);
+    // corrections relative to whatever the dense part decodes to at that position -> exact
+    let lv = to_f32(&q.levels);
+    let (g, ng, wpg) = (p.group as usize, q.n_groups(), q.words_per_group());
+    let mut o = Outliers::default();
+    for &i in &picks {
+        let (r, c) = (i / cols, i % cols);
+        let gi = r * ng + c / g;
+        let dense = q.scales[gi].to_f32() * lv[unpack(&q.words[gi * wpg..(gi + 1) * wpg], p.bits, c % g) as usize];
+        if o.runs.len() < 3 || o.runs[o.runs.len() - 3] != r as u32 {
+            let start = o.cols.len() as u32;
+            o.runs.extend_from_slice(&[r as u32, start, start]);
+        }
+        o.cols.push(c as u32);
+        o.vals.push(w[i] - dense);
+        let n = o.runs.len();
+        o.runs[n - 1] = o.cols.len() as u32;
+    }
+    q.outliers = o;
+    q
 }
 
 /// (SQNR in dB, relative RMS error) of a quantised tensor against the original.

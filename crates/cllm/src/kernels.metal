@@ -99,27 +99,119 @@ kernel void qmv(QMV_ARGS) {
     device const uint*  tokens [[buffer(3)]], \
     device float*       out    [[buffer(4)]], \
     constant uint&      K      [[buffer(5)]], \
-    constant uint&      pos    [[buffer(6)]], \
-    uint gid [[thread_position_in_grid]]
+    constant uint&      pos0   [[buffer(6)]], \
+    uint2 gid [[thread_position_in_grid]]
 
+// gid.x = group within the row, gid.y = token t (row tokens[pos0 + t] -> out[t, :])
 template<uint B, uint G>
 kernel void embed_q(EMB_ARGS) {
     constexpr uint WPG = G * B / 32u;
     const uint ng = K / G;
-    if (gid >= ng) return;
-    const ulong row = tokens[pos];
-    device const uint* wr = W + (row * ng + gid) * WPG;
+    if (gid.x >= ng) return;
+    const ulong row = tokens[pos0 + gid.y];
+    device const uint* wr = W + (row * ng + gid.x) * WPG;
     uint w[WPG];
     for (uint i = 0; i < WPG; i++) w[i] = wr[i];
-    const float s = float(S[row * ng + gid]);
-    for (uint j = 0; j < G; j++) out[gid * G + j] = s * float(CB[get_code<B>(w, j)]);
+    const float s = float(S[row * ng + gid.x]);
+    device float* o = out + (ulong)gid.y * K + gid.x * G;
+    for (uint j = 0; j < G; j++) o[j] = s * float(CB[get_code<B>(w, j)]);
+}
+
+// ------------------------------------------------------------------ compressed mat x mat (prefill)
+// y[T,N] = x[T,K] . W[N,K]^T for a block of up to TB tokens: weights are read and decoded ONCE
+// per token block (instead of once per token), which is what makes prompt processing fast.
+// Same row/lane layout as qmv; threadgroup grid = (row blocks, token blocks).
+#define QMM_TB 8u
+#define QMM_ARGS \
+    device const uint*  W  [[buffer(0)]], \
+    device const half*  S  [[buffer(1)]], \
+    device const half*  CB [[buffer(2)]], \
+    device const float* x  [[buffer(3)]], \
+    device float*       y  [[buffer(4)]], \
+    constant uint&      N  [[buffer(5)]], \
+    constant uint&      K  [[buffer(6)]], \
+    constant uint&      T  [[buffer(7)]], \
+    uint2 tg  [[threadgroup_position_in_grid]], \
+    uint sg   [[simdgroup_index_in_threadgroup]], \
+    uint lane [[thread_index_in_simdgroup]], \
+    uint tid  [[thread_index_in_threadgroup]]
+
+template<uint B, uint G>
+kernel void qmm(QMM_ARGS) {
+    constexpr uint NL = 1u << B;
+    constexpr uint WPG = G * B / 32u;
+    constexpr uint R = qmv_r<WPG>();
+    threadgroup float lut[NL];
+    for (uint i = tid; i < NL; i += TG) lut[i] = float(CB[i]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint row0 = (tg.x * (TG / 32u) + sg) * R;
+    const uint t0 = tg.y * QMM_TB;
+    if (row0 >= N) return;
+    const uint ng = K / G;
+    uint rr[R];
+    for (uint r = 0; r < R; r++) rr[r] = min(row0 + r, N - 1u);
+    device const float* xt[QMM_TB];
+    for (uint t = 0; t < QMM_TB; t++) xt[t] = x + (ulong)min(t0 + t, T - 1u) * K;
+    float acc[R][QMM_TB];
+    for (uint r = 0; r < R; r++) for (uint t = 0; t < QMM_TB; t++) acc[r][t] = 0.0f;
+    for (uint g = lane; g < ng; g += 32u) {
+        uint w[R][WPG];
+        for (uint r = 0; r < R; r++) {
+            device const uint* wr = W + ((ulong)rr[r] * ng + g) * WPG;
+            for (uint i = 0; i < WPG; i++) w[r][i] = wr[i];
+        }
+        float part[R][QMM_TB];
+        for (uint r = 0; r < R; r++) for (uint t = 0; t < QMM_TB; t++) part[r][t] = 0.0f;
+        for (uint j = 0; j < G; j += 4u) {
+            float4 v[R];
+            for (uint r = 0; r < R; r++)
+                v[r] = float4(lut[get_code<B>(w[r], j)], lut[get_code<B>(w[r], j + 1u)],
+                              lut[get_code<B>(w[r], j + 2u)], lut[get_code<B>(w[r], j + 3u)]);
+            for (uint t = 0; t < QMM_TB; t++) {
+                const float4 xx = *(device const float4*)(xt[t] + g * G + j);
+                for (uint r = 0; r < R; r++) part[r][t] += dot(v[r], xx);
+            }
+        }
+        for (uint r = 0; r < R; r++) {
+            const float s = float(S[(ulong)rr[r] * ng + g]);
+            for (uint t = 0; t < QMM_TB; t++) acc[r][t] += part[r][t] * s;
+        }
+    }
+    for (uint r = 0; r < R; r++) {
+        for (uint t = 0; t < QMM_TB; t++) {
+            const float s = simd_sum(acc[r][t]);
+            if (lane == 0 && row0 + r < N && t0 + t < T) y[(ulong)(t0 + t) * N + row0 + r] = s;
+        }
+    }
 }
 
 #define INST(B, G) \
     template [[host_name("qmv_b" #B "_g" #G)]] kernel void qmv<B, G>(QMV_ARGS); \
+    template [[host_name("qmm_b" #B "_g" #G)]] kernel void qmm<B, G>(QMM_ARGS); \
     template [[host_name("embed_q_b" #B "_g" #G)]] kernel void embed_q<B, G>(EMB_ARGS);
 #define INST_B(B) INST(B, 32) INST(B, 64) INST(B, 128)
 INST_B(2) INST_B(3) INST_B(4) INST_B(5) INST_B(6) INST_B(7) INST_B(8)
+
+// Sparse exact corrections ("super weights") on top of qmv/qmm output. One thread per
+// (row-run, token): a run lists all exceptions of one row, so no two threads write the same y.
+kernel void outlier_add(device const uint*  runs   [[buffer(0)]],
+                        device const uint*  cols   [[buffer(1)]],
+                        device const float* vals   [[buffer(2)]],
+                        device const float* x      [[buffer(3)]],
+                        device float*       y      [[buffer(4)]],
+                        constant uint&      N      [[buffer(5)]],
+                        constant uint&      K      [[buffer(6)]],
+                        constant uint&      n_runs [[buffer(7)]],
+                        constant uint&      n_tok  [[buffer(8)]],
+                        uint gid [[thread_position_in_grid]]) {
+    if (gid >= n_runs * n_tok) return;
+    const uint ri = gid % n_runs, t = gid / n_runs;
+    const uint row = runs[3 * ri], s = runs[3 * ri + 1], e = runs[3 * ri + 2];
+    device const float* xt = x + (ulong)t * K;
+    float acc = 0.0f;
+    for (uint i = s; i < e; i++) acc += vals[i] * xt[cols[i]];
+    y[(ulong)t * N + row] += acc;
+}
 
 // ------------------------------------------------------------------ dense half (verification)
 kernel void mv_f16(device const half*  W [[buffer(0)]],
@@ -144,21 +236,24 @@ kernel void embed_f16(device const half* W      [[buffer(0)]],
                       device const uint* tokens [[buffer(1)]],
                       device float*      out    [[buffer(2)]],
                       constant uint&     K      [[buffer(3)]],
-                      constant uint&     pos    [[buffer(4)]],
-                      uint gid [[thread_position_in_grid]]) {
-    if (gid < K) out[gid] = float(W[(ulong)tokens[pos] * K + gid]);
+                      constant uint&     pos0   [[buffer(4)]],
+                      uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x < K) out[(ulong)gid.y * K + gid.x] = float(W[(ulong)tokens[pos0 + gid.y] * K + gid.x]);
 }
 
 // ------------------------------------------------------------------ elementwise / norms
-// One threadgroup of TG threads. y = x * rsqrt(mean(x^2) + eps) * w   (LLaMA RMSNorm)
+// One threadgroup of TG threads per token row. y = x * rsqrt(mean(x^2) + eps) * w  (LLaMA RMSNorm)
 kernel void rmsnorm(device const float* x   [[buffer(0)]],
                     device const float* w   [[buffer(1)]],
                     device float*       y   [[buffer(2)]],
                     constant uint&      n   [[buffer(3)]],
                     constant float&     eps [[buffer(4)]],
+                    uint row  [[threadgroup_position_in_grid]],
                     uint tid  [[thread_index_in_threadgroup]],
                     uint sg   [[simdgroup_index_in_threadgroup]],
                     uint lane [[thread_index_in_simdgroup]]) {
+    x += (ulong)row * n;
+    y += (ulong)row * n;
     threadgroup float part[TG / 32u];
     float ss = 0.0f;
     for (uint i = tid; i < n; i += TG) ss += x[i] * x[i];
@@ -172,20 +267,28 @@ kernel void rmsnorm(device const float* x   [[buffer(0)]],
 }
 
 // RoPE (HF "rotate_half" layout: pairs (i, i + hd/2)) on q and k, then store k and v
-// into the half KV cache at position pos. One thread per (head, i < hd/2).
+// into the half KV cache. Token t of the batch sits at position pos0 + t.
+// One thread per (token, head, i < hd/2).
 kernel void rope_cache(device float*       q       [[buffer(0)]],
                        device const float* k       [[buffer(1)]],
                        device const float* v       [[buffer(2)]],
                        device half*        kc      [[buffer(3)]],
                        device half*        vc      [[buffer(4)]],
-                       constant uint&      pos     [[buffer(5)]],
+                       constant uint&      pos0    [[buffer(5)]],
                        constant uint&      n_heads [[buffer(6)]],
                        constant uint&      hd      [[buffer(7)]],
                        constant float&     theta   [[buffer(8)]],
+                       constant uint&      n_tok   [[buffer(9)]],
                        uint gid [[thread_position_in_grid]]) {
     const uint hh = hd / 2u;
-    if (gid >= n_heads * hh) return;
-    const uint h = gid / hh, i = gid % hh;
+    const uint per_tok = n_heads * hh;
+    if (gid >= n_tok * per_tok) return;
+    const uint t = gid / per_tok;
+    const uint pos = pos0 + t;
+    q += (ulong)t * n_heads * hd;
+    k += (ulong)t * n_heads * hd;
+    v += (ulong)t * n_heads * hd;
+    const uint h = (gid % per_tok) / hh, i = gid % hh;
     const float inv = 1.0f / precise::pow(theta, float(2u * i) / float(hd));
     const float ang = float(pos) * inv;
     const float c = precise::cos(ang), s = precise::sin(ang);
@@ -201,21 +304,26 @@ kernel void rope_cache(device float*       q       [[buffer(0)]],
     vc[base + b] = half(v[b]);
 }
 
-// Causal attention for one new token over n_pos cached positions. One threadgroup per head.
+// Causal attention. Token t of the batch (position pos0 + t) attends to positions 0..pos0+t.
+// One threadgroup per (head, token).
 kernel void attention(device const float* q       [[buffer(0)]],
                       device const half*  kc      [[buffer(1)]],
                       device const half*  vc      [[buffer(2)]],
                       device float*       out     [[buffer(3)]],
-                      constant uint&      n_pos   [[buffer(4)]],
+                      constant uint&      pos0    [[buffer(4)]],
                       constant uint&      n_heads [[buffer(5)]],
                       constant uint&      hd      [[buffer(6)]],
-                      uint h    [[threadgroup_position_in_grid]],
+                      uint2 tgp [[threadgroup_position_in_grid]],
                       uint tid  [[thread_index_in_threadgroup]],
                       uint sg   [[simdgroup_index_in_threadgroup]],
                       uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float sc[MAX_CTX];
     threadgroup float red[TG / 32u];
+    const uint h = tgp.x;
     const uint dim = n_heads * hd;
+    const uint n_pos = pos0 + tgp.y + 1u;
+    q += (ulong)tgp.y * dim;
+    out += (ulong)tgp.y * dim;
     const float scale = precise::rsqrt(float(hd));
     device const float4* q4 = (device const float4*)(q + h * hd);
     float mx = -INFINITY;

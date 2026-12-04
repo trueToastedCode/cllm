@@ -21,6 +21,7 @@ struct Opts {
     group: u32,
     codebook: Codebook,
     dense: bool,
+    outlier_sigma: f32,
 }
 
 fn usage() -> ! {
@@ -28,13 +29,14 @@ fn usage() -> ! {
         "usage: <exporter> | cllm-convert --out FILE [--bits 4] [--head-bits 6] [--group 64] [--codebook km|nf|uniform] [--dense]\n\
          --bits       bits per weight index for transformer layers (2..8)\n\
          --head-bits  bits for the sensitive embedding / lm_head tables\n\
-         --dense      store 2-D weights as plain fp16 (exact; used for verification)"
+         --dense      store 2-D weights as plain fp16 (exact; used for verification)\n\
+         --outlier-sigma S  store weights with |w| > S x RMS exactly as sparse exceptions (default 12, 0 = off)"
     );
     std::process::exit(2)
 }
 
 fn parse() -> Opts {
-    let mut o = Opts { out: String::new(), bits: 4, head_bits: 6, group: 64, codebook: Codebook::Km, dense: false };
+    let mut o = Opts { out: String::new(), bits: 4, head_bits: 6, group: 64, codebook: Codebook::Km, dense: false, outlier_sigma: 12.0 };
     let a: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < a.len() {
@@ -45,6 +47,7 @@ fn parse() -> Opts {
             "--head-bits" => o.head_bits = v().parse().unwrap_or_else(|_| usage()),
             "--group" => o.group = v().parse().unwrap_or_else(|_| usage()),
             "--codebook" => o.codebook = v().parse().unwrap_or_else(|e| panic!("{e}")),
+            "--outlier-sigma" => o.outlier_sigma = v().parse().unwrap_or_else(|_| usage()),
             "--dense" => {
                 o.dense = true;
                 i += 1;
@@ -77,6 +80,7 @@ fn main() {
     let (mut config, mut tokenizer, mut source) = (Value::Null, Value::Null, Value::Null);
     // per-tensor report rows: (name, params, stored bits, sqnr dB or inf for exact)
     let mut rows: Vec<(String, usize, f64, f64)> = Vec::new();
+    let mut n_outliers = 0usize;
     loop {
         let mut lb = [0u8; 4];
         if inp.read_exact(&mut lb).is_err() {
@@ -112,12 +116,16 @@ fn main() {
                     let head = name.contains("embed_tokens") || name.contains("lm_head");
                     let bits = if head { o.head_bits } else { o.bits };
                     let (r, c) = (shape[0], shape[1..].iter().product());
-                    let q = quant::quantize(&x, r, c, QParams { bits, group: o.group, codebook: o.codebook });
+                    // the embedding is a row lookup (no matmul), so it gets no sparse exceptions
+                    let sigma = if name.contains("embed_tokens") { 0.0 } else { o.outlier_sigma };
+                    let q = quant::quantize_with_outliers(&x, r, c, QParams { bits, group: o.group, codebook: o.codebook }, sigma, 1e-3);
                     let (db, _) = quant::sqnr(&x, &q);
                     w.add_q(&name, &q, db).unwrap();
+                    n_outliers += q.outliers.len();
                     eprintln!(
-                        "{name:<48} {r:>6}x{c:<6} q{bits} {:.3} b/w  SQNR {db:5.2} dB  {:.1}s",
+                        "{name:<48} {r:>6}x{c:<6} q{bits} {:.3} b/w  SQNR {db:5.2} dB  exceptions {:>5}  {:.1}s",
                         q.bits_per_weight(),
+                        q.outliers.len(),
                         t.elapsed().as_secs_f64()
                     );
                     rows.push((name, n, q.stored_bits() as f64, db));
@@ -142,6 +150,7 @@ fn main() {
         "source": source,
         "dense": o.dense,
         "bits": o.bits, "head_bits": o.head_bits, "group": o.group, "codebook": o.codebook,
+        "outlier_sigma": o.outlier_sigma, "outliers": n_outliers,
         "params": all_params,
         "bits_per_weight": all_bits / all_params.max(1) as f64,
         "mean_sqnr_db": if q.is_empty() { Value::Null } else { mean_db.into() },
@@ -156,6 +165,7 @@ fn main() {
     if let Some(wr) = worst {
         println!("weight SQNR       {mean_db:.2} dB mean (param-weighted); worst: {} {:.2} dB", wr.0, wr.3);
     }
+    println!("exact exceptions  {n_outliers} weights (|w| > {} x RMS, stored as sparse corrections)", o.outlier_sigma);
     println!("time              {:.1} s", t0.elapsed().as_secs_f64());
     let mut rec = meta;
     rec["file"] = o.out.clone().into();

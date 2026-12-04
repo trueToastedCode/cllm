@@ -30,6 +30,17 @@ pub struct QMeta {
     pub scales_off: u64,
     pub words_off: u64,
     pub sqnr_db: f64,
+    /// sparse exact corrections (super weights): [row,start,end) runs, cols, f32 deltas
+    #[serde(default)]
+    pub n_outliers: u64,
+    #[serde(default)]
+    pub n_runs: u64,
+    #[serde(default)]
+    pub runs_off: u64,
+    #[serde(default)]
+    pub ocols_off: u64,
+    #[serde(default)]
+    pub ovals_off: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -73,9 +84,28 @@ pub fn pack_parts(parts: &[&[u8]]) -> (Vec<u8>, Vec<u64>) {
     (out, offs)
 }
 
-/// The three parts of a quantised tensor, in blob order.
-pub fn q_parts(t: &QTensor) -> [&[u8]; 3] {
-    [as_bytes(&t.levels), as_bytes(&t.scales), as_bytes(&t.words)]
+/// The parts of a quantised tensor, in blob order.
+pub fn q_parts(t: &QTensor) -> [&[u8]; 6] {
+    let o = &t.outliers;
+    [as_bytes(&t.levels), as_bytes(&t.scales), as_bytes(&t.words), as_bytes(&o.runs), as_bytes(&o.cols), as_bytes(&o.vals)]
+}
+
+/// Index metadata for a quantised tensor whose parts were laid out at `offs`.
+pub fn q_meta(t: &QTensor, offs: &[u64], sqnr_db: f64) -> QMeta {
+    QMeta {
+        bits: t.p.bits,
+        group: t.p.group,
+        codebook: t.p.codebook,
+        cb_off: offs[0],
+        scales_off: offs[1],
+        words_off: offs[2],
+        sqnr_db,
+        n_outliers: t.outliers.len() as u64,
+        n_runs: t.outliers.n_runs() as u64,
+        runs_off: offs[3],
+        ocols_off: offs[4],
+        ovals_off: offs[5],
+    }
 }
 
 pub struct Writer {
@@ -127,15 +157,7 @@ impl Writer {
 
     pub fn add_q(&mut self, name: &str, t: &QTensor, sqnr_db: f64) -> io::Result<()> {
         let offs = self.blob(name, "q", vec![t.rows, t.cols], &q_parts(t))?;
-        self.tensors.get_mut(name).unwrap().q = Some(QMeta {
-            bits: t.p.bits,
-            group: t.p.group,
-            codebook: t.p.codebook,
-            cb_off: offs[0],
-            scales_off: offs[1],
-            words_off: offs[2],
-            sqnr_db,
-        });
+        self.tensors.get_mut(name).unwrap().q = Some(q_meta(t, &offs, sqnr_db));
         Ok(())
     }
 
@@ -189,6 +211,35 @@ impl ModelFile {
 
     pub fn file_bytes(&self) -> u64 {
         self.mmap.len() as u64
+    }
+
+    /// Decode rows [r0, r1) of a 2-D tensor to f32 on the CPU (reference path for checks).
+    pub fn decode_rows(&self, name: &str, r0: usize, r1: usize) -> Vec<f32> {
+        let e = self.entry(name);
+        let b = self.blob(e);
+        let cols = e.shape[1];
+        match (e.dtype.as_str(), &e.q) {
+            ("f16", _) => cast::<f16>(b)[r0 * cols..r1 * cols].iter().map(|v| v.to_f32()).collect(),
+            ("f32", _) => cast::<f32>(b)[r0 * cols..r1 * cols].to_vec(),
+            ("q", Some(q)) => {
+                let (g, bits) = (q.group as usize, q.bits);
+                let (ng, wpg) = (cols / g, g * bits as usize / 32);
+                let levels: Vec<f32> = cast::<f16>(&b[q.cb_off as usize..q.cb_off as usize + (2usize << (bits - 1)) * 2]).iter().map(|v| v.to_f32()).collect();
+                let scales = cast::<f16>(&b[q.scales_off as usize..]);
+                let words = cast::<u32>(&b[q.words_off as usize..]);
+                let runs = &cast::<u32>(&b[q.runs_off as usize..])[..q.n_runs as usize * 3];
+                let ocols = &cast::<u32>(&b[q.ocols_off as usize..])[..q.n_outliers as usize];
+                let ovals = &cast::<f32>(&b[q.ovals_off as usize..])[..q.n_outliers as usize];
+                let mut out = vec![0f32; (r1 - r0) * cols];
+                for (i, r) in (r0..r1).enumerate() {
+                    let row = &mut out[i * cols..(i + 1) * cols];
+                    crate::quant::decode_row(&levels, &scales[r * ng..(r + 1) * ng], &words[r * ng * wpg..(r + 1) * ng * wpg], bits, g, row);
+                    crate::quant::Outliers::apply_row(runs, ocols, ovals, r, row);
+                }
+                out
+            }
+            (d, _) => panic!("cannot decode dtype {d}"),
+        }
     }
 
     /// Sum of tensor bytes (excluding padding/index).
