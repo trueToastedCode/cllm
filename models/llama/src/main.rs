@@ -14,7 +14,7 @@
 use cllm::bench::{self, gb, median, M1_PEAK_GBS};
 use cllm::format::ModelFile;
 use cllm::gpu::{Buf, Cmd, Gpu};
-use cllm::ops::{self, Weight};
+use cllm::ops::{self, Place, Weight, WeightLoader};
 use cllm::sampler::Sampler;
 use cllm::tokenizer::Tokenizer;
 use serde_json::{json, Value};
@@ -103,10 +103,11 @@ impl Llama {
         let cfg = Cfg::from(&mf.index.config);
         let tok = Tokenizer::from_json(&mf.index.tokenizer).unwrap_or_else(|e| die(&e));
         let ctx = ctx.min(ops::MAX_CTX);
-        let w = |n: &str| Weight::from_file(&gpu, &mf, n);
+        let mut ld = WeightLoader::new(&gpu, &mf);
+        let mut w = |n: &str| ld.load(n, Place::Device);
         let layers = (0..cfg.n_layers)
             .map(|i| {
-                let p = |s: &str| w(&format!("model.layers.{i}.{s}.weight"));
+                let mut p = |s: &str| w(&format!("model.layers.{i}.{s}.weight"));
                 Layer {
                     attn_norm: p("input_layernorm"),
                     wq: p("self_attn.q_proj"),
@@ -121,10 +122,11 @@ impl Llama {
             })
             .collect();
         let (embed, norm, head) = (w("model.embed_tokens.weight"), w("model.norm.weight"), w("lm_head.weight"));
-        let f = |n: usize| gpu.alloc(n * 4 * BATCH);
+        ld.finish();
+        let f = |n: usize| gpu.alloc_dev(n * 4 * BATCH);
         let a = Acts { x: f(cfg.dim), xb: f(cfg.dim), q: f(cfg.dim), k: f(cfg.dim), v: f(cfg.dim), att: f(cfg.dim), ao: f(cfg.dim), hb: f(cfg.ffn), hb2: f(cfg.ffn) };
-        let kc = (0..cfg.n_layers).map(|_| gpu.alloc(ctx * cfg.dim * 2)).collect();
-        let vc = (0..cfg.n_layers).map(|_| gpu.alloc(ctx * cfg.dim * 2)).collect();
+        let kc = (0..cfg.n_layers).map(|_| gpu.alloc_dev(ctx * cfg.dim * 2)).collect();
+        let vc = (0..cfg.n_layers).map(|_| gpu.alloc_dev(ctx * cfg.dim * 2)).collect();
         let (tokens, logits) = (gpu.alloc(ctx * 4), gpu.alloc(cfg.vocab * 4));
         eprintln!("loaded {path} in {:.2}s  ({} layers, dim {}, {})", t.elapsed().as_secs_f64(), cfg.n_layers, cfg.dim, gpu.info());
         Llama { gpu, cfg, tok, embed, layers, norm, head, a, kc, vc, tokens, logits, ctx, mf }

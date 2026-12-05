@@ -60,6 +60,8 @@ fn qmv_matches_cpu_all_formats() {
     let w = r.vec(rows * cols, 0.05);
     let x = r.vec(cols, 1.0);
     let xb = gpu.upload(&x);
+    println!("{}", gpu.info());
+    let mut bad = Vec::new();
     for bits in 2..=8u32 {
         for group in [32u32, 64, 128] {
             let q = quant::quantize(&w, rows, cols, QParams { bits, group, codebook: Codebook::Km });
@@ -70,9 +72,12 @@ fn qmv_matches_cpu_all_formats() {
             ops::matvec(&gpu, &mut c, &wt, &xb, &y, 0);
             c.finish();
             let e = cpu::rel_err(y.slice::<f32>(), &want);
-            assert!(e < 1e-5, "qmv b{bits} g{group}: rel err {e:e}");
+            if e >= 1e-5 {
+                bad.push(format!("b{bits} g{group}: {e:.2e}"));
+            }
         }
     }
+    assert!(bad.is_empty(), "qmv rel err >= 1e-5: {}", bad.join(", "));
 }
 
 #[test]

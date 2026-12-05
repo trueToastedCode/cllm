@@ -2,12 +2,38 @@
 // Conventions: activations are float32, KV cache is half, weights are our compressed format
 // ("q": per-group half scale + bits-wide codebook indices packed LSB-first in uint32 words)
 // or dense half for verification runs.
+//
+// Compiled per device with preprocessor macros (gpu.rs, from detected capabilities):
+//   CLLM_SIMDGROUP_MATRIX  1 = Apple GPU family 7+: prefill GEMM on simdgroup_matrix (8x8 MMA);
+//                          0 = portable tiled GEMM (threadgroup memory only; AMD/Intel GPUs)
+//   SIMD_W                 threads per simdgroup as a compile-time constant (Apple GPUs: 32u);
+//                          0u = read it at runtime ([[threads_per_simdgroup]]; AMD: 32 or 64)
 #include <metal_stdlib>
+#ifndef CLLM_SIMDGROUP_MATRIX
+#define CLLM_SIMDGROUP_MATRIX 1
+#endif
+#ifndef SIMD_W
+#define SIMD_W 32u
+#endif
+#if CLLM_SIMDGROUP_MATRIX
 #include <metal_simdgroup_matrix>
+#endif
 using namespace metal;
 
 #define TG 256u          // threads per threadgroup for most kernels
 #define MAX_CTX 4096u    // attention scratch (threadgroup memory: 16 KiB)
+
+// SIMD width: kernels that use it add SW_ARG to their parameters and read SW_VAL.
+// RED_N sizes per-simdgroup reduction arrays (enough for SIMD widths down to 4).
+#if SIMD_W
+#define SW_ARG
+#define SW_VAL SIMD_W
+#define RED_N (TG / SIMD_W)
+#else
+#define SW_ARG , uint sw_rt [[threads_per_simdgroup]]
+#define SW_VAL sw_rt
+#define RED_N (TG / 4u)
+#endif
 
 // Code j of a packed group of G B-bit codes, bit-planar layout (see quant.rs): B is split into
 // planes of 8/4/2/1 bits stored one after another; within a plane of width k each word holds
@@ -36,12 +62,29 @@ inline uint get_code(thread const uint* w, uint j) {
 // in threadgroup memory; the group scale is applied once per group to the partial dot product.
 // Host side must use the same R: see ops::qmv_rows_per_simdgroup.
 template<uint WPG> constexpr uint qmv_r() { return WPG <= 8u ? 4u : (WPG <= 16u ? 2u : 1u); }
+// Inner-loop unrolling. Apple: full. Elsewhere at most 16 iterations: the AMD compiler (macOS 15,
+// RX 5700 XT) miscompiles the fully unrolled G=128, R=4 case (row 1 of every 4 came out wrong;
+// see tests/gpu_ops.rs qmv_matches_cpu_all_formats). Override with QMV_UNROLL_N (CLLM_MSL_DEFINES).
+#if !defined(QMV_UNROLL_N) && defined(CLLM_APPLE) && !CLLM_APPLE
+#define QMV_UNROLL_N 16
+#endif
+#define CLLM_STR(x) #x
+#ifdef QMV_UNROLL_N
+#define QMV_PRAGMA_UNROLL _Pragma(CLLM_STR(unroll(QMV_UNROLL_N)))
+#else
+#define QMV_PRAGMA_UNROLL _Pragma("unroll")
+#endif
 
 // Load one group's packed words with the widest aligned vector loads (16 B, else 8 B).
 // A group starts at a multiple of WPG*4 bytes, so uint4 needs WPG%4==0 and uint2 WPG%2==0.
+#ifndef QMV_SCALAR_LOAD
+#define QMV_SCALAR_LOAD 0
+#endif
 template<uint WPG>
 inline void load_words(device const uint* wr, thread uint* w) {
-    if (WPG % 4u == 0u) {
+    if (QMV_SCALAR_LOAD) {
+        for (uint i = 0; i < WPG; i++) w[i] = wr[i];
+    } else if (WPG % 4u == 0u) {
         device const uint4* v = (device const uint4*)wr;
         for (uint i = 0; i < WPG / 4u; i++) {
             const uint4 t = v[i];
@@ -68,24 +111,26 @@ inline void load_words(device const uint* wr, thread uint* w) {
     uint tg   [[threadgroup_position_in_grid]], \
     uint sg   [[simdgroup_index_in_threadgroup]], \
     uint lane [[thread_index_in_simdgroup]], \
-    uint tid  [[thread_index_in_threadgroup]]
+    uint tid  [[thread_index_in_threadgroup]] \
+    SW_ARG
 
 template<uint B, uint G>
 kernel void qmv(QMV_ARGS) {
     constexpr uint NL = 1u << B;
     constexpr uint WPG = G * B / 32u;
+    const uint SW = SW_VAL;
     threadgroup float lut[NL];
     for (uint i = tid; i < NL; i += TG) lut[i] = float(CB[i]);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     constexpr uint R = qmv_r<WPG>();
-    const uint row0 = (tg * (TG / 32u) + sg) * R;
+    const uint row0 = (tg * (TG / SW) + sg) * R;
     if (row0 >= N) return;
     const uint ng = K / G;
     uint rr[R];
     for (uint r = 0; r < R; r++) rr[r] = min(row0 + r, N - 1u);  // clamp: tail rows discarded
     float acc[R];
     for (uint r = 0; r < R; r++) acc[r] = 0.0f;
-    for (uint g = lane; g < ng; g += 32u) {
+    for (uint g = lane; g < ng; g += SW) {
         uint w[R][WPG];
         for (uint r = 0; r < R; r++) {
             device const uint* wr = W + ((ulong)rr[r] * ng + g) * WPG;
@@ -94,7 +139,7 @@ kernel void qmv(QMV_ARGS) {
         device const float4* xv = (device const float4*)(x + g * G);
         float part[R];
         for (uint r = 0; r < R; r++) part[r] = 0.0f;
-        #pragma unroll
+        QMV_PRAGMA_UNROLL
         for (uint j = 0; j < G; j += 4u) {
             const float4 xx = xv[j >> 2];
             for (uint r = 0; r < R; r++) {
@@ -173,6 +218,7 @@ inline uint code_dev(device const uint* gw, uint j) {
     uint lane [[thread_index_in_simdgroup]], \
     uint tid  [[thread_index_in_threadgroup]]
 
+#if CLLM_SIMDGROUP_MATRIX
 template<uint B, uint G>
 kernel void qmm(QMM_ARGS) {
     constexpr uint NL = 1u << B;
@@ -223,6 +269,64 @@ kernel void qmm(QMM_ARGS) {
         if (t0 + t < T && row0 + r < N) y[(ulong)(t0 + t) * N + row0 + r] = wt[i];
     }
 }
+#else
+// Portable version (any Metal GPU, any SIMD width): same tile and dispatch as above, plain
+// threadgroup-memory GEMM. Tiles are stored k-major (wt[k][row], xs[k][tok]) so the inner loop
+// reads one float4 of 4 rows and one float2 of 2 tokens per k. Thread -> 4 rows x 2 tokens:
+// rq = tid % 16 (rows 4rq..4rq+3), tp = tid / 16 (tokens 2tp, 2tp+1); 16 x 16 = 256 threads.
+// WLD pads the weight tile rows (64 + 4 floats) to spread the decode writes over memory banks.
+#define MM_WLD (MM_ROWS + 4u)
+template<uint B, uint G>
+kernel void qmm(QMM_ARGS) {
+    constexpr uint NL = 1u << B;
+    constexpr uint WPG = G * B / 32u;
+    threadgroup float lut[NL];
+    threadgroup float xs[MM_KC * MM_TOK];    //  8 KiB activation tile, xs[k * 32 + t]
+    threadgroup float wt[MM_KC * MM_WLD];    // 17 KiB decoded weight tile, wt[k * WLD + r]
+    for (uint i = tid; i < NL; i += TG) lut[i] = float(CB[i]);
+    const uint row0 = tg.x * MM_ROWS, t0 = tg.y * MM_TOK;
+    const uint ng = K / G;
+    const uint rq = tid % 16u, tp = tid / 16u;
+    float4 acc0 = 0.0f, acc1 = 0.0f;   // rows 4rq..+3 for token 2tp, 2tp+1
+    const uint dr = tid >> 2, dk = (tid & 3u) * 16u;
+    const uint wrow = min(row0 + dr, N - 1u);
+    for (uint k0 = 0; k0 < K; k0 += MM_KC) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);  // lut ready / previous tiles consumed
+        for (uint i = tid; i < MM_TOK * MM_KC / 4u; i += TG) {
+            const uint t = i / (MM_KC / 4u), c4 = i % (MM_KC / 4u);
+            float4 v = 0.0f;
+            if (t0 + t < T) v = *(device const float4*)(x + (ulong)(t0 + t) * K + k0 + c4 * 4u);
+            xs[(c4 * 4u + 0u) * MM_TOK + t] = v.x;
+            xs[(c4 * 4u + 1u) * MM_TOK + t] = v.y;
+            xs[(c4 * 4u + 2u) * MM_TOK + t] = v.z;
+            xs[(c4 * 4u + 3u) * MM_TOK + t] = v.w;
+        }
+        {
+            const uint k = k0 + dk, g = k / G, j0 = k % G;
+            device const uint* gw = W + ((ulong)wrow * ng + g) * WPG;
+            const float s = float(S[(ulong)wrow * ng + g]);
+            for (uint j = 0; j < 16u; j++) wt[(dk + j) * MM_WLD + dr] = s * lut[code_dev<B, G>(gw, j0 + j)];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll(8)
+        for (uint k = 0; k < MM_KC; k++) {
+            const float4 w4 = *(threadgroup const float4*)(wt + k * MM_WLD + rq * 4u);
+            const float2 x2 = *(threadgroup const float2*)(xs + k * MM_TOK + tp * 2u);
+            acc0 = fma(w4, float4(x2.x), acc0);
+            acc1 = fma(w4, float4(x2.y), acc1);
+        }
+    }
+    const uint r = row0 + rq * 4u;
+    const float4 accs[2] = {acc0, acc1};
+    for (uint i = 0; i < 2u; i++) {
+        const uint t = t0 + tp * 2u + i;
+        if (t >= T) break;
+        device float* yr = y + (ulong)t * N + r;
+        for (uint c = 0; c < 4u; c++)
+            if (r + c < N) yr[c] = accs[i][c];
+    }
+}
+#endif
 
 #define INST(B, G) \
     template [[host_name("qmv_b" #B "_g" #G)]] kernel void qmv<B, G>(QMV_ARGS); \
@@ -260,13 +364,15 @@ kernel void mv_f16(device const half*  W [[buffer(0)]],
                    constant uint&      K [[buffer(4)]],
                    uint tg   [[threadgroup_position_in_grid]],
                    uint sg   [[simdgroup_index_in_threadgroup]],
-                   uint lane [[thread_index_in_simdgroup]]) {
-    const uint row = tg * (TG / 32u) + sg;
+                   uint lane [[thread_index_in_simdgroup]]
+                   SW_ARG) {
+    const uint SW = SW_VAL;
+    const uint row = tg * (TG / SW) + sg;
     if (row >= N) return;
     device const half4*  wr = (device const half4*)(W + (ulong)row * K);
     device const float4* xv = (device const float4*)x;
     float acc = 0.0f;
-    for (uint i = lane; i < K / 4u; i += 32u) acc += dot(float4(wr[i]), xv[i]);
+    for (uint i = lane; i < K / 4u; i += SW) acc += dot(float4(wr[i]), xv[i]);
     acc = simd_sum(acc);
     if (lane == 0) y[row] = acc;
 }
@@ -290,17 +396,19 @@ kernel void rmsnorm(device const float* x   [[buffer(0)]],
                     uint row  [[threadgroup_position_in_grid]],
                     uint tid  [[thread_index_in_threadgroup]],
                     uint sg   [[simdgroup_index_in_threadgroup]],
-                    uint lane [[thread_index_in_simdgroup]]) {
+                    uint lane [[thread_index_in_simdgroup]]
+                    SW_ARG) {
+    const uint NSG = TG / SW_VAL;
     x += (ulong)row * n;
     y += (ulong)row * n;
-    threadgroup float part[TG / 32u];
+    threadgroup float part[RED_N];
     float ss = 0.0f;
     for (uint i = tid; i < n; i += TG) ss += x[i] * x[i];
     ss = simd_sum(ss);
     if (lane == 0) part[sg] = ss;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float tot = 0.0f;
-    for (uint i = 0; i < TG / 32u; i++) tot += part[i];
+    for (uint i = 0; i < NSG; i++) tot += part[i];
     const float r = precise::rsqrt(tot / float(n) + eps);
     for (uint i = tid; i < n; i += TG) y[i] = x[i] * r * w[i];
 }
@@ -355,9 +463,11 @@ kernel void attention(device const float* q       [[buffer(0)]],
                       uint2 tgp [[threadgroup_position_in_grid]],
                       uint tid  [[thread_index_in_threadgroup]],
                       uint sg   [[simdgroup_index_in_threadgroup]],
-                      uint lane [[thread_index_in_simdgroup]]) {
+                      uint lane [[thread_index_in_simdgroup]]
+                      SW_ARG) {
+    const uint NSG = TG / SW_VAL;
     threadgroup float sc[MAX_CTX];
-    threadgroup float red[TG / 32u];
+    threadgroup float red[RED_N];
     const uint h = tgp.x;
     const uint dim = n_heads * hd;
     const uint n_pos = pos0 + tgp.y + 1u;
@@ -378,7 +488,7 @@ kernel void attention(device const float* q       [[buffer(0)]],
     if (lane == 0) red[sg] = mx;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     mx = red[0];
-    for (uint i = 1; i < TG / 32u; i++) mx = max(mx, red[i]);
+    for (uint i = 1; i < NSG; i++) mx = max(mx, red[i]);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float sum = 0.0f;
     for (uint p = tid; p < n_pos; p += TG) {
@@ -390,7 +500,7 @@ kernel void attention(device const float* q       [[buffer(0)]],
     if (lane == 0) red[sg] = sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float tot = 0.0f;
-    for (uint i = 0; i < TG / 32u; i++) tot += red[i];
+    for (uint i = 0; i < NSG; i++) tot += red[i];
     const float inv = 1.0f / tot;
     for (uint d = tid; d < hd; d += TG) {
         float o = 0.0f;

@@ -2,12 +2,17 @@
 //! Model programs only talk to this layer (and never to Metal directly).
 
 use crate::format::{pack_parts, q_parts, Entry, ModelFile};
-use crate::gpu::{Arg, Buf, Cmd, Gpu};
+use crate::gpu::{Arg, Buf, Cmd, Gpu, Uploader};
 use crate::quant::QTensor;
 use half::f16;
 
 const TG: usize = 256;
-const ROWS_PER_TG: usize = TG / 32;
+
+/// Simdgroups per threadgroup of a kernel = rows per threadgroup of the one-row-per-simdgroup
+/// kernels (8 on Apple GPUs; 4 on a 64-wide AMD GPU). Must match TG / SW in kernels.metal.
+fn simdgroups_per_tg(g: &Gpu, kernel: &str) -> usize {
+    TG / g.simd_width(kernel)
+}
 // qmm (prefill GEMM) tile: MM_ROWS x MM_TOK output per threadgroup, K in chunks of MM_KC
 const MM_ROWS: usize = 64;
 const MM_TOK: usize = 32;
@@ -40,11 +45,63 @@ pub enum Weight {
     F32 { buf: Buf, len: usize },
 }
 
+/// Where a weight lives. `Device`: zero-copy view of the file on unified memory, a VRAM copy on
+/// a discrete GPU. `Host`: always a zero-copy view of the file in system RAM (on a discrete GPU
+/// it is read over PCIe each use; for models that do not fit in VRAM).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    Device,
+    Host,
+}
+
+/// Loads weights from a model file, uploading to VRAM in large batches on discrete GPUs.
+/// Call [`WeightLoader::finish`] before running anything that uses the weights.
+pub struct WeightLoader<'a> {
+    gpu: &'a Gpu,
+    mf: &'a ModelFile,
+    up: Option<Uploader<'a>>,
+    /// bytes placed with `Place::Device` / `Place::Host`
+    pub device_bytes: usize,
+    pub host_bytes: usize,
+}
+
+impl<'a> WeightLoader<'a> {
+    pub fn new(gpu: &'a Gpu, mf: &'a ModelFile) -> Self {
+        let up = if gpu.caps.unified { None } else { Some(Uploader::new(gpu)) };
+        WeightLoader { gpu, mf, up, device_bytes: 0, host_bytes: 0 }
+    }
+
+    pub fn load(&mut self, name: &str, place: Place) -> Weight {
+        let e = self.mf.entry(name);
+        let ptr = unsafe { self.mf.mmap.as_ptr().add(e.offset as usize) };
+        let len = e.padded as usize;
+        match place {
+            Place::Device => self.device_bytes += len,
+            Place::Host => self.host_bytes += len,
+        }
+        let buf = match (&mut self.up, place) {
+            (Some(up), Place::Device) => up.upload(ptr, len),
+            _ => self.gpu.wrap(ptr, len),
+        };
+        Weight::from_entry(buf, e)
+    }
+
+    /// Wait for all uploads. Returns (device bytes, host bytes).
+    pub fn finish(self) -> (usize, usize) {
+        if let Some(up) = self.up {
+            up.finish();
+        }
+        (self.device_bytes, self.host_bytes)
+    }
+}
+
 impl Weight {
+    /// One weight from a file (VRAM on discrete GPUs). For many weights use [`WeightLoader`].
     pub fn from_file(gpu: &Gpu, mf: &ModelFile, name: &str) -> Weight {
-        let e = mf.entry(name);
-        let buf = gpu.wrap(unsafe { mf.mmap.as_ptr().add(e.offset as usize) }, e.padded as usize);
-        Self::from_entry(buf, e)
+        let mut l = WeightLoader::new(gpu, mf);
+        let w = l.load(name, Place::Device);
+        l.finish();
+        w
     }
 
     fn from_entry(buf: Buf, e: &Entry) -> Weight {
@@ -76,7 +133,7 @@ impl Weight {
     /// Upload an in-memory quantised tensor (tests, benchmarks).
     pub fn from_qtensor(gpu: &Gpu, t: &QTensor) -> Weight {
         let (bytes, offs) = pack_parts(&q_parts(t));
-        let buf = gpu.upload(&bytes);
+        let buf = gpu.upload_dev(&bytes);
         let e = Entry {
             dtype: "q".into(),
             shape: vec![t.rows, t.cols],
@@ -89,11 +146,11 @@ impl Weight {
     }
 
     pub fn from_f16(gpu: &Gpu, rows: usize, cols: usize, d: &[f16]) -> Weight {
-        Weight::F16 { buf: gpu.upload(d), rows, cols }
+        Weight::F16 { buf: gpu.upload_dev(d), rows, cols }
     }
 
     pub fn from_f32(gpu: &Gpu, d: &[f32]) -> Weight {
-        Weight::F32 { buf: gpu.upload(d), len: d.len() }
+        Weight::F32 { buf: gpu.upload_dev(d), len: d.len() }
     }
 
     /// Bytes the GPU must read for one full mat×vec with this weight.
@@ -146,7 +203,7 @@ pub fn qmv_rows_per_simdgroup(bits: u32, group: u32) -> usize {
 pub fn matmul(g: &Gpu, c: &mut Cmd, w: &Weight, x: &Buf, x_off: usize, y: &Buf, y_off: usize, n_tok: usize) {
     match w {
         Weight::Q { buf, rows, cols, bits, group, cb, sc, w: wo, mv, mm, outl, .. } => {
-            let rpt = ROWS_PER_TG * qmv_rows_per_simdgroup(*bits, *group);
+            let rpt = simdgroups_per_tg(g, mv) * qmv_rows_per_simdgroup(*bits, *group);
             let mut args = vec![Arg::Buf(buf, *wo), Arg::Buf(buf, *sc), Arg::Buf(buf, *cb), Arg::Buf(x, x_off * 4), Arg::Buf(y, y_off * 4), Arg::U32(*rows as u32), Arg::U32(*cols as u32)];
             if n_tok > 1 && cols % MM_KC == 0 {
                 args.push(Arg::U32(n_tok as u32));
@@ -177,7 +234,7 @@ pub fn matmul(g: &Gpu, c: &mut Cmd, w: &Weight, x: &Buf, x_off: usize, y: &Buf, 
                 c.dispatch(
                     g.pipe("mv_f16"),
                     &[Arg::Buf(buf, 0), Arg::Buf(x, (x_off + t * cols) * 4), Arg::Buf(y, (y_off + t * rows) * 4), Arg::U32(*rows as u32), Arg::U32(*cols as u32)],
-                    [cdiv(*rows, ROWS_PER_TG), 1, 1],
+                    [cdiv(*rows, simdgroups_per_tg(g, "mv_f16")), 1, 1],
                     [TG, 1, 1],
                 );
             }
