@@ -3,6 +3,7 @@
 // ("q": per-group half scale + bits-wide codebook indices packed LSB-first in uint32 words)
 // or dense half for verification runs.
 #include <metal_stdlib>
+#include <metal_simdgroup_matrix>
 using namespace metal;
 
 #define TG 256u          // threads per threadgroup for most kernels
@@ -138,10 +139,26 @@ kernel void embed_q(EMB_ARGS) {
 }
 
 // ------------------------------------------------------------------ compressed mat x mat (prefill)
-// y[T,N] = x[T,K] . W[N,K]^T for a block of up to TB tokens: weights are read and decoded ONCE
-// per token block (instead of once per token), which is what makes prompt processing fast.
-// Same row/lane layout as qmv; threadgroup grid = (row blocks, token blocks).
-#define QMM_TB 8u
+// y[T,N] = x[T,K] . W[N,K]^T, tiled GEMM on the simdgroup-matrix units (8x8 MMA).
+// A threadgroup owns a 64-row x 32-token output tile. Per 64-wide K chunk it (1) loads the
+// activation tile x[32 tok x 64] into threadgroup memory, (2) decodes the weight tile
+// W[64 rows x 64] from our format into threadgroup memory (each weight decoded exactly once per
+// 32 tokens), (3) each of the 8 simdgroups multiplies its 8 rows by the 4 token sub-tiles.
+#define MM_ROWS 64u   // output rows per threadgroup   (ops.rs MM_ROWS)
+#define MM_TOK  32u   // tokens per threadgroup        (ops.rs MM_TOK)
+#define MM_KC   64u   // K chunk                       (K must be a multiple)
+
+// Code j of a group read straight from device memory (runtime j, bit-planar layout).
+template<uint B, uint G>
+inline uint code_dev(device const uint* gw, uint j) {
+    uint code = 0u, shift = 0u, base = 0u;
+    if (B & 8u) { code |= ((gw[base + j / 4u] >> ((j % 4u) * 8u)) & 255u) << shift; shift += 8u; base += G * 8u / 32u; }
+    if (B & 4u) { code |= ((gw[base + j / 8u] >> ((j % 8u) * 4u)) & 15u) << shift; shift += 4u; base += G * 4u / 32u; }
+    if (B & 2u) { code |= ((gw[base + j / 16u] >> ((j % 16u) * 2u)) & 3u) << shift; shift += 2u; base += G * 2u / 32u; }
+    if (B & 1u) { code |= ((gw[base + j / 32u] >> (j % 32u)) & 1u) << shift; }
+    return code;
+}
+
 #define QMM_ARGS \
     device const uint*  W  [[buffer(0)]], \
     device const half*  S  [[buffer(1)]], \
@@ -160,47 +177,50 @@ template<uint B, uint G>
 kernel void qmm(QMM_ARGS) {
     constexpr uint NL = 1u << B;
     constexpr uint WPG = G * B / 32u;
-    constexpr uint R = qmv_r<WPG>();
     threadgroup float lut[NL];
+    threadgroup float xs[MM_TOK * MM_KC];    //  8 KiB activation tile
+    threadgroup float wt[MM_ROWS * MM_KC];   // 16 KiB decoded weight tile (reused for output)
     for (uint i = tid; i < NL; i += TG) lut[i] = float(CB[i]);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    const uint row0 = (tg.x * (TG / 32u) + sg) * R;
-    const uint t0 = tg.y * QMM_TB;
-    if (row0 >= N) return;
+    const uint row0 = tg.x * MM_ROWS, t0 = tg.y * MM_TOK;
     const uint ng = K / G;
-    uint rr[R];
-    for (uint r = 0; r < R; r++) rr[r] = min(row0 + r, N - 1u);
-    device const float* xt[QMM_TB];
-    for (uint t = 0; t < QMM_TB; t++) xt[t] = x + (ulong)min(t0 + t, T - 1u) * K;
-    float acc[R][QMM_TB];
-    for (uint r = 0; r < R; r++) for (uint t = 0; t < QMM_TB; t++) acc[r][t] = 0.0f;
-    for (uint g = lane; g < ng; g += 32u) {
-        uint w[R][WPG];
-        for (uint r = 0; r < R; r++) {
-            load_words<WPG>(W + ((ulong)rr[r] * ng + g) * WPG, w[r]);
+    simdgroup_float8x8 acc[4];
+    for (uint i = 0; i < 4u; i++) acc[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    // decode assignment: thread -> (row dr, 16 consecutive k at dk); 16 divides every group size
+    const uint dr = tid >> 2, dk = (tid & 3u) * 16u;
+    const uint wrow = min(row0 + dr, N - 1u);
+    for (uint k0 = 0; k0 < K; k0 += MM_KC) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);  // lut ready / previous tiles consumed
+        for (uint i = tid; i < MM_TOK * MM_KC / 4u; i += TG) {
+            const uint t = i / (MM_KC / 4u), c4 = i % (MM_KC / 4u);
+            float4 v = 0.0f;
+            if (t0 + t < T) v = *(device const float4*)(x + (ulong)(t0 + t) * K + k0 + c4 * 4u);
+            *(threadgroup float4*)(xs + t * MM_KC + c4 * 4u) = v;
         }
-        float part[R][QMM_TB];
-        for (uint r = 0; r < R; r++) for (uint t = 0; t < QMM_TB; t++) part[r][t] = 0.0f;
-        for (uint j = 0; j < G; j += 4u) {
-            float4 v[R];
-            for (uint r = 0; r < R; r++)
-                v[r] = float4(lut[get_code<B, G>(w[r], j)], lut[get_code<B, G>(w[r], j + 1u)],
-                              lut[get_code<B, G>(w[r], j + 2u)], lut[get_code<B, G>(w[r], j + 3u)]);
-            for (uint t = 0; t < QMM_TB; t++) {
-                const float4 xx = *(device const float4*)(xt[t] + g * G + j);
-                for (uint r = 0; r < R; r++) part[r][t] += dot(v[r], xx);
+        {
+            const uint k = k0 + dk, g = k / G, j0 = k % G;
+            device const uint* gw = W + ((ulong)wrow * ng + g) * WPG;
+            const float s = float(S[(ulong)wrow * ng + g]);
+            threadgroup float* dst = wt + dr * MM_KC + dk;
+            for (uint j = 0; j < 16u; j++) dst[j] = s * lut[code_dev<B, G>(gw, j0 + j)];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0; kk < MM_KC; kk += 8u) {
+            simdgroup_float8x8 bm;   // B[k][r] = W[row0 + sg*8 + r][k0 + kk + k]
+            simdgroup_load(bm, wt + (sg * 8u) * MM_KC + kk, MM_KC, ulong2(0, 0), true);
+            for (uint tt = 0; tt < 4u; tt++) {
+                simdgroup_float8x8 am;   // A[t][k] = x[t0 + tt*8 + t][k0 + kk + k]
+                simdgroup_load(am, xs + (tt * 8u) * MM_KC + kk, MM_KC);
+                simdgroup_multiply_accumulate(acc[tt], am, bm, acc[tt]);
             }
         }
-        for (uint r = 0; r < R; r++) {
-            const float s = float(S[(ulong)rr[r] * ng + g]);
-            for (uint t = 0; t < QMM_TB; t++) acc[r][t] += part[r][t] * s;
-        }
     }
-    for (uint r = 0; r < R; r++) {
-        for (uint t = 0; t < QMM_TB; t++) {
-            const float s = simd_sum(acc[r][t]);
-            if (lane == 0 && row0 + r < N && t0 + t < T) y[(ulong)(t0 + t) * N + row0 + r] = s;
-        }
+    // stage the [32 tok x 64 rows] tile in threadgroup memory, then a bounds-checked copy to y
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint tt = 0; tt < 4u; tt++) simdgroup_store(acc[tt], wt + (tt * 8u) * MM_ROWS + sg * 8u, MM_ROWS);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < MM_TOK * MM_ROWS; i += TG) {
+        const uint t = i / MM_ROWS, r = i % MM_ROWS;
+        if (t0 + t < T && row0 + r < N) y[(ulong)(t0 + t) * N + row0 + r] = wt[i];
     }
 }
 

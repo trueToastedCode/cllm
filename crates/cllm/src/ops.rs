@@ -8,7 +8,10 @@ use half::f16;
 
 const TG: usize = 256;
 const ROWS_PER_TG: usize = TG / 32;
-const QMM_TB: usize = 8; // tokens per block in the qmm kernel (QMM_TB in kernels.metal)
+// qmm (prefill GEMM) tile: MM_ROWS x MM_TOK output per threadgroup, K in chunks of MM_KC
+const MM_ROWS: usize = 64;
+const MM_TOK: usize = 32;
+const MM_KC: usize = 64;
 pub const MAX_CTX: usize = 4096;
 
 fn cdiv(a: usize, b: usize) -> usize {
@@ -145,11 +148,15 @@ pub fn matmul(g: &Gpu, c: &mut Cmd, w: &Weight, x: &Buf, x_off: usize, y: &Buf, 
         Weight::Q { buf, rows, cols, bits, group, cb, sc, w: wo, mv, mm, outl, .. } => {
             let rpt = ROWS_PER_TG * qmv_rows_per_simdgroup(*bits, *group);
             let mut args = vec![Arg::Buf(buf, *wo), Arg::Buf(buf, *sc), Arg::Buf(buf, *cb), Arg::Buf(x, x_off * 4), Arg::Buf(y, y_off * 4), Arg::U32(*rows as u32), Arg::U32(*cols as u32)];
-            if n_tok == 1 {
-                c.dispatch(g.pipe(mv), &args, [cdiv(*rows, rpt), 1, 1], [TG, 1, 1]);
-            } else {
+            if n_tok > 1 && cols % MM_KC == 0 {
                 args.push(Arg::U32(n_tok as u32));
-                c.dispatch(g.pipe(mm), &args, [cdiv(*rows, rpt), cdiv(n_tok, QMM_TB), 1], [TG, 1, 1]);
+                c.dispatch(g.pipe(mm), &args, [cdiv(*rows, MM_ROWS), cdiv(n_tok, MM_TOK), 1], [TG, 1, 1]);
+            } else {
+                for t in 0..n_tok {
+                    args[3] = Arg::Buf(x, (x_off + t * cols) * 4);
+                    args[4] = Arg::Buf(y, (y_off + t * rows) * 4);
+                    c.dispatch(g.pipe(mv), &args, [cdiv(*rows, rpt), 1, 1], [TG, 1, 1]);
+                }
             }
             let (n_runs, ro, co, vo) = *outl;
             if n_runs > 0 {
