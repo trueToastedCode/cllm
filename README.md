@@ -13,9 +13,13 @@ framework at runtime.
   - `mem.rs` — memory planner (weights / KV cache / activations vs the GPU's budget)
   - `ops.rs` — GPU ops: compressed mat×vec (decode) and mat×mat (prefill), exceptions, embedding,
     RMSNorm, RoPE + KV cache, causal attention, SwiGLU, residual add
-  - `tokenizer.rs`, `sampler.rs`, `cpu.rs` (reference ops for tests), `bench.rs` (results log)
+  - `tokenizer.rs` (SentencePiece), `bpe.rs` (byte-level BPE), `sampler.rs`, `cpu.rs` (reference ops
+    for tests), `bench.rs` (results log)
 - `crates/cllm-convert` — compresses a checkpoint into a `.cq` file and prints a compression report
-- `models/llama` — **the model program**: runs exactly one architecture (LLaMA 1/2, Vicuna, LLaVA's LM)
+  (reads Hugging Face safetensors directly with `--hf`, or a stream from `tools/export_hf.py`)
+- `models/llama` — **a model program**: runs exactly one architecture (LLaMA 1/2, Vicuna, LLaVA's LM)
+- `models/qwen2` — **a model program** for Qwen2 / Qwen2.5 (grouped-query attention, q/k/v biases,
+  byte-level BPE, ChatML), see "Qwen2.5" below
 - `tools/` — Python side: exporter, calibration, Hugging Face reference, verification,
   independent `.cq` decoder (`cq.py`), outlier inspection, report
 
@@ -81,6 +85,49 @@ also runs those modules on our *decompressed* weights (decoded by `tools/cq.py`,
 decoder), which separates **engine error** (our Metal code vs transformers on identical weights) from
 **compression error** (the cost of the number format). Calibration uses a different text
 (`tools/calib_text.txt`) so the quality numbers are not tuned on the test text.
+
+## Qwen2.5 (`cllm-qwen2`)
+
+A second model program for Qwen2 / Qwen2.5 instruct models. Conversion needs no Python: the
+converter reads the safetensors shards, `config.json` and `tokenizer.json` directly.
+
+```sh
+# download + convert (keeps the shards; add --fetch to download them shard by shard instead and
+# delete each one after it is converted: peak disk = one shard + output)
+HF=work/hf/Qwen2.5-7B-Instruct   # config.json, generation_config.json, tokenizer*.json, *.safetensors
+target/release/cllm-convert --hf $HF --out work/qwen2.5-7b-instruct-q4.cq --bits 4 --head-bits 6
+#   or: --fetch https://huggingface.co/Qwen/Qwen2.5-7B-Instruct/resolve/main (with only the json files in $HF)
+
+target/release/cllm-qwen2 chat -m work/qwen2.5-7b-instruct-q4.cq         # /reset /stats /quit
+target/release/cllm-qwen2 run  -m work/qwen2.5-7b-instruct-q4.cq -p "Prove that sqrt(2) is irrational."
+target/release/cllm-qwen2 info -m work/qwen2.5-7b-instruct-q4.cq         # which --ctx fits
+.venv/bin/python tools/verify_qwen2.py --hf $HF --model work/qwen2.5-7b-instruct-q4.cq
+```
+
+Chat defaults follow Qwen's generation config: temperature 0.7, top-p 0.8, top-k 20 (`--temp 0` for
+deterministic answers), context 4096, answers up to 1024 tokens (`--n`). Stop tokens come from
+`generation_config.json` (`<|im_end|>`, `<|endoftext|>`); logit rows beyond the tokenizer's 151,665
+ids (the embedding is padded to 152,064) are never sampled. Not implemented: repetition penalty
+(Qwen suggests 1.05), sliding-window attention (unused by Qwen2.5), contexts beyond `MAX_CTX` 4096,
+activation-aware compression for `--hf` conversions.
+
+**What changed in the framework:** `rope_cache` / `attention` take the number of key/value heads
+(grouped-query attention; LLaMA passes n_kv = n_heads, the same arithmetic as before), an
+`add_bias` op, the byte-level BPE tokenizer (`cllm::bpe`, NFC + the pre-tokenizer regex via
+`fancy-regex` + rank merges + added tokens), optional top-k in the sampler.
+
+**Measured: Qwen2.5-7B-Instruct, 4-bit (4.33 GB, 4.54 bits/weight, 22.95 dB mean SQNR), RX 5700 XT**
+
+| | |
+|---|---|
+| tokenizer vs Hugging Face `tokenizers` | 13/13 test strings identical (ChatML, NFC, CJK, emoji, code, whitespace runs) |
+| engine vs transformers' Qwen2 modules, same decompressed weights | rel. error 6.4e-4, top-1 100%, KL 0.00000, perplexity identical (9.707) |
+| total vs transformers on the original bf16 weights | top-1 93%, KL 0.043, perplexity 9.479 -> 9.707 (+2.4%): all of it is 4-bit compression |
+| decode | **46.1 tok/s** (21.7 ms/token, 180 GB/s effective = 40% of measured peak) |
+| prompt prefill | 152 tok/s (609-token prompt) |
+| VRAM | 3.9 GB weights + 0.23 GB KV cache at ctx 4096 (GQA: 4 KV heads, 57 KB per token) |
+| conversion | 12 min on a 4-core i5-7500 (no Python) |
+| the 7 math prompts in `tools/math_prompts.txt` | 7/7 correct proofs / code / explanations (LLaVA-1.5-13B q3a: about 1.5/7) |
 
 ## Hackintosh / AMD GPUs
 
