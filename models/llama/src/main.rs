@@ -2,6 +2,9 @@
 //! Everything model-specific lives in this file; all building blocks come from the `cllm` framework.
 //!
 //! Commands:
+//!   chat     -m FILE [--temp 0.7] [--n 512] [--ctx 2048] [--system TEXT] [--quiet]
+//!            interactive multi-turn chat (/reset, /stats, /quit); history stays in the KV cache
+//!   check    -m FILE                         GPU kernels vs CPU decode on this file's tensors
 //!   info     -m FILE                         model + GPU summary
 //!   run      -m FILE -p TEXT [-n 128] [--temp 0] [--raw] [--ctx 1024]   generate text + speed stats
 //!   bench    -m FILE [--tokens 32]           bandwidth roofline, per-kernel GB/s, decode tok/s
@@ -190,15 +193,20 @@ impl Llama {
 
     /// Process prompt tokens in batches of BATCH; logits of the last one.
     fn prefill(&self, ids: &[u32]) -> (f64, f64) {
+        self.prefill_at(0, ids)
+    }
+
+    /// Append `ids` at positions start.. (earlier positions stay in the KV cache).
+    fn prefill_at(&self, start: usize, ids: &[u32]) -> (f64, f64) {
         for (i, &t) in ids.iter().enumerate() {
-            self.set_token(i, t);
+            self.set_token(start + i, t);
         }
         let t = Instant::now();
         let mut c = self.gpu.cmd();
-        for pos0 in (0..ids.len()).step_by(BATCH) {
-            let n = BATCH.min(ids.len() - pos0);
-            let last = pos0 + n == ids.len();
-            self.encode(&mut c, pos0, n, if last { Logits::Last(&self.logits) } else { Logits::None });
+        for off in (0..ids.len()).step_by(BATCH) {
+            let n = BATCH.min(ids.len() - off);
+            let last = off + n == ids.len();
+            self.encode(&mut c, start + off, n, if last { Logits::Last(&self.logits) } else { Logits::None });
         }
         let gs = c.finish();
         (t.elapsed().as_secs_f64(), gs)
@@ -311,6 +319,83 @@ fn cmd_run(a: &Args) {
                "gen_tokens": walls.len(), "decode_ms": w * 1e3, "decode_tok_s": 1.0 / w, "gpu_ms": g * 1e3,
                "gb_per_token": gb(bpt), "effective_gbs": gb(bpt) / w}),
     );
+}
+
+/// Interactive multi-turn chat (Vicuna v1.1 template). The conversation lives in the KV cache:
+/// each turn only prefills the new user message, then streams the answer until </s>.
+fn cmd_chat(a: &Args) {
+    let m = Llama::load(&a.req("model", "m"), a.num("ctx", "c", 2048));
+    let max_new: usize = a.num("n", "n", 512);
+    let mut sampler = Sampler::new(a.num("temp", "t", 0.7), a.num("top-p", "top-p", 0.9), a.num("seed", "s", cllm::bench::unix_time()));
+    let system = a.get("system", "system").cloned().unwrap_or_else(|| VICUNA_SYSTEM.to_string());
+    let quiet = a.flag("quiet");
+    eprintln!("\nchat ready ({} tokens of context). Commands: /reset  /stats  /quit   (Ctrl-D exits)\n", m.ctx);
+    let stdin = std::io::stdin();
+    let mut out = std::io::stdout();
+    let mut pos = 0usize; // tokens currently in the KV cache
+    let mut turns = 0usize;
+    let mut last_stats = String::new();
+    loop {
+        print!("\x1b[1myou>\x1b[0m ");
+        out.flush().ok();
+        let mut line = String::new();
+        if stdin.read_line(&mut line).unwrap_or(0) == 0 {
+            println!();
+            break;
+        }
+        let msg = line.trim();
+        match msg {
+            "" => continue,
+            "/quit" | "/exit" => break,
+            "/reset" => {
+                (pos, turns) = (0, 0);
+                println!("(conversation cleared)");
+                continue;
+            }
+            "/stats" => {
+                println!("{} turns, {pos}/{} context tokens used. last turn: {last_stats}", turns, m.ctx);
+                continue;
+            }
+            _ => {}
+        }
+        // first turn: BOS + system prompt; later turns follow the previous </s>
+        let text = if pos == 0 { format!("{system} USER: {msg} ASSISTANT:") } else { format!("USER: {msg} ASSISTANT:") };
+        let ids = m.tok.encode(&text, pos == 0);
+        if pos + ids.len() + 16 > m.ctx {
+            println!("(context full: {pos}/{} tokens — type /reset to start a new conversation)", m.ctx);
+            continue;
+        }
+        let (pf, _) = m.prefill_at(pos, &ids);
+        pos += ids.len();
+        print!("\x1b[1;36mai>\x1b[0m ");
+        let mut prev = *ids.last().unwrap();
+        let t = Instant::now();
+        let mut n_gen = 0;
+        loop {
+            let next = sampler.sample(m.logits.slice::<f32>());
+            let stop = next == m.tok.eos || n_gen >= max_new || pos + 1 >= m.ctx;
+            // the answer (and its </s>) becomes part of the history for the next turn
+            m.set_token(pos, if stop { m.tok.eos } else { next });
+            m.step(pos);
+            pos += 1;
+            if stop {
+                break;
+            }
+            let bytes = m.tok.decode(prev, next);
+            let bytes = if n_gen == 0 && bytes.first() == Some(&b' ') { bytes[1..].to_vec() } else { bytes };
+            out.write_all(&bytes).ok();
+            out.flush().ok();
+            prev = next;
+            n_gen += 1;
+        }
+        turns += 1;
+        let s = t.elapsed().as_secs_f64();
+        last_stats = format!("prompt {} tok in {:.2}s, answer {n_gen} tok at {:.1} tok/s", ids.len(), pf, n_gen as f64 / s.max(1e-9));
+        println!();
+        if !quiet {
+            println!("\x1b[2m[{last_stats} | context {pos}/{}]\x1b[0m", m.ctx);
+        }
+    }
 }
 
 fn cmd_bench(a: &Args) {
@@ -481,13 +566,14 @@ fn main() {
     let a = Args::parse();
     match a.cmd.as_str() {
         "run" => cmd_run(&a),
+        "chat" => cmd_chat(&a),
         "bench" => cmd_bench(&a),
         "eval" => cmd_eval(&a),
         "info" => cmd_info(&a),
         "tokenize" => cmd_tokenize(&a),
         "check" => cmd_check(&a),
         _ => {
-            eprintln!("usage: cllm-llama <run|bench|eval|info|tokenize> -m MODEL.cq [options]\n  see the header of models/llama/src/main.rs");
+            eprintln!("usage: cllm-llama <chat|run|bench|eval|check|info|tokenize> -m MODEL.cq [options]\n  see the header of models/llama/src/main.rs");
             std::process::exit(2)
         }
     }

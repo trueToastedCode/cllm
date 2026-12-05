@@ -44,12 +44,16 @@ Converter options: `--bits 2..8` (transformer layers), `--head-bits` (embedding 
 ## Run
 
 ```sh
+target/release/cllm-llama chat -m work/llava13b-q4a.cq          # interactive chat (/reset /stats /quit)
 target/release/cllm-llama run -m work/llava13b-q4a.cq -p "Why is the sky blue?" -n 200
 target/release/cllm-llama run -m work/llava13b-q4a.cq -p "Once upon a time" --raw --temp 0.7
 target/release/cllm-llama info -m work/llava13b-q4a.cq
 ```
 
-`run` wraps the prompt in the Vicuna chat template (`--raw` disables it) and prints speed stats.
+`chat` keeps the whole conversation in the GPU's KV cache, so each turn only processes your new
+message. Options: `--temp 0.7` (0 = deterministic), `--n 512` (max answer length), `--ctx 2048`
+(memory; up to 4096, ~0.8 GB KV cache per 1024 tokens), `--system "..."`, `--quiet` (no stats line).
+`run` is a one-shot prompt with the Vicuna chat template (`--raw` disables it) and prints speed stats.
 
 ## Measure
 
