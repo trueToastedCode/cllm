@@ -1,0 +1,7 @@
+Explain why the square root of 2 is irrational. Give the proof step by step in plain words.
+Why does the sum 1 + 1/2 + 1/4 + 1/8 + ... never go above 2, even though we keep adding numbers forever? Explain it without formulas, using a picture or a story.
+Here is a "proof" that 1 = 2. Let a = b. Then a² = ab, so a² − b² = ab − b², so (a+b)(a−b) = b(a−b), so a + b = b, so 2b = b, so 2 = 1. Which step is wrong, and why?
+Write a short Python function that checks whether a number is prime. Then explain why it is enough to test divisors only up to the square root of the number.
+Explain the Monty Hall problem and why switching doors is the better choice. Many people think it is 50/50 — explain where that intuition goes wrong.
+Describe how binary search works and explain why it needs about log₂(n) steps for a sorted list of n items. Then write it in Python.
+Using mathematical induction, prove that the sum of the first n odd numbers equals n². Explain each part of the induction (base case, step) clearly.

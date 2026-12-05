@@ -238,7 +238,8 @@ fn fetch(url: &str, dst: &Path) {
     let part = dst.with_extension("part");
     eprintln!("[fetch] {url}");
     let ok = std::process::Command::new("curl")
-        .args(["-fL", "--retry", "5", "--retry-delay", "3", "-C", "-", "-#", "-o"])
+        // --retry-all-errors: also retry refused / failed connections (e.g. network briefly down)
+        .args(["-fL", "--retry", "30", "--retry-delay", "10", "--retry-all-errors", "-C", "-", "-#", "-o"])
         .arg(&part)
         .arg(url)
         .status()
