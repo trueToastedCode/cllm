@@ -33,8 +33,10 @@ def make_config(cfg_json, n_layers):
 
 
 @torch.no_grad()
-def reference_logits(hf_dir, ids, n_layers=None, log=print, weights=None):
-    """weights: optional tensor source (e.g. tools/cq.CQ to run HF on our decompressed weights)."""
+def reference_logits(hf_dir, ids, n_layers=None, log=print, weights=None, capture=None):
+    """weights: optional tensor source (e.g. tools/cq.CQ to run HF on our decompressed weights).
+    capture: optional dict; filled with the per-input-channel RMS of the activations entering every
+    linear layer, keyed by that layer's weight name (used for activation-aware compression)."""
     torch.set_num_threads(os.cpu_count() or 8)
     cj = load_config(hf_dir)
     L = cj["num_hidden_layers"] if n_layers is None else n_layers
@@ -48,7 +50,18 @@ def reference_logits(hf_dir, ids, n_layers=None, log=print, weights=None):
     mask = torch.full((T, T), float("-inf")).triu(1)[None, None]
     layer = ml.LlamaDecoderLayer(cfg, layer_idx=0).float().eval()
     keys = list(layer.state_dict().keys())
+    cur = {"i": 0}
+    if capture is not None:
+        def hook_for(name):
+            def hook(_mod, args):
+                x = args[0].detach().float().reshape(-1, args[0].shape[-1])
+                capture[f"model.layers.{cur['i']}.{name}.weight"] = x.pow(2).mean(0).sqrt().numpy()
+            return hook
+
+        for name in ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj", "self_attn.o_proj", "mlp.gate_proj", "mlp.up_proj", "mlp.down_proj"]:
+            layer.get_submodule(name).register_forward_pre_hook(hook_for(name))
     for i in range(L):
+        cur["i"] = i
         layer.load_state_dict({k: W[f"model.layers.{i}.{k}"].float() for k in keys})
         out = layer(h, attention_mask=mask, position_ids=pos, position_embeddings=(cos, sin))
         h = out[0] if isinstance(out, tuple) else out
@@ -57,5 +70,8 @@ def reference_logits(hf_dir, ids, n_layers=None, log=print, weights=None):
     norm = ml.LlamaRMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
     norm.weight.copy_(W["model.norm.weight"].float())
     head = W["lm_head.weight"] if "lm_head.weight" in W else W["model.embed_tokens.weight"]
-    logits = norm(h)[0] @ head.float().T
+    hn = norm(h)[0]
+    if capture is not None:
+        capture["lm_head.weight"] = hn.pow(2).mean(0).sqrt().numpy()
+    logits = hn @ head.float().T
     return logits.numpy().astype(np.float32)

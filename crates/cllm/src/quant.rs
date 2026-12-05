@@ -265,18 +265,21 @@ fn round_f16(s: f32) -> f32 {
     f16::from_f32(s).to_f32().max(F16_TINY)
 }
 
-fn group_err(x: &[f32], s: f32, lv: &[f32], mids: &[f32]) -> f32 {
+/// Squared error of a group, optionally weighted per element (activation-aware: wt = E[x_k^2]).
+fn group_err(x: &[f32], wt: Option<&[f32]>, s: f32, lv: &[f32], mids: &[f32]) -> f32 {
     x.iter()
-        .map(|&v| {
+        .enumerate()
+        .map(|(j, &v)| {
             let d = v - s * lv[nearest(v / s, mids)];
-            d * d
+            d * d * wt.map_or(1.0, |w| w[j])
         })
         .sum()
 }
 
-/// Per-group fp16 scale: clipping search (absmax * 0.9^k) + 3 least-squares refinements.
-/// Costs no bits — it only picks a better value for the scale that is stored anyway.
-fn choose_scale(x: &[f32], lv: &[f32], mids: &[f32], lmax: f32) -> f32 {
+/// Per-group fp16 scale: clipping search (absmax * 0.9^k) + 3 least-squares refinements,
+/// minimising the (optionally activation-weighted) error. Costs no bits — it only picks a
+/// better value for the scale that is stored anyway.
+fn choose_scale(x: &[f32], wt: Option<&[f32]>, lv: &[f32], mids: &[f32], lmax: f32) -> f32 {
     let amax = x.iter().fold(0f32, |a, v| a.max(v.abs()));
     if amax == 0.0 {
         return F16_TINY;
@@ -285,7 +288,7 @@ fn choose_scale(x: &[f32], lv: &[f32], mids: &[f32], lmax: f32) -> f32 {
     let mut f = 1.0f32;
     for _ in 0..14 {
         let s = round_f16(amax * f / lmax);
-        let e = group_err(x, s, lv, mids);
+        let e = group_err(x, wt, s, lv, mids);
         if e < best_e {
             (best_s, best_e) = (s, e);
         }
@@ -293,16 +296,17 @@ fn choose_scale(x: &[f32], lv: &[f32], mids: &[f32], lmax: f32) -> f32 {
     }
     for _ in 0..3 {
         let (mut xq, mut qq) = (0f32, 0f32);
-        for &v in x {
+        for (j, &v) in x.iter().enumerate() {
             let l = lv[nearest(v / best_s, mids)];
-            xq += v * l;
-            qq += l * l;
+            let a = wt.map_or(1.0, |w| w[j]);
+            xq += a * v * l;
+            qq += a * l * l;
         }
         if qq <= 0.0 {
             break;
         }
         let s = round_f16(xq / qq);
-        let e = group_err(x, s, lv, mids);
+        let e = group_err(x, wt, s, lv, mids);
         if e < best_e {
             (best_s, best_e) = (s, e);
         }
@@ -312,6 +316,11 @@ fn choose_scale(x: &[f32], lv: &[f32], mids: &[f32], lmax: f32) -> f32 {
 
 /// Encode a row-major f32 matrix. Parallel over rows.
 pub fn quantize(w: &[f32], rows: usize, cols: usize, p: QParams) -> QTensor {
+    quantize_weighted(w, rows, cols, p, None)
+}
+
+/// Encode with optional per-column error weights (len = cols), e.g. E[x_k^2] of the input.
+pub fn quantize_weighted(w: &[f32], rows: usize, cols: usize, p: QParams, col_w: Option<&[f32]>) -> QTensor {
     let g = p.group as usize;
     assert!(cols % g == 0, "cols {cols} not divisible by group {g}");
     assert!((g * p.bits as usize) % 32 == 0 && (2..=8).contains(&p.bits));
@@ -336,7 +345,7 @@ pub fn quantize(w: &[f32], rows: usize, cols: usize, p: QParams) -> QTensor {
             let mut codes = vec![0u8; g];
             for gi in 0..ng {
                 let x = &w[r * cols + gi * g..r * cols + (gi + 1) * g];
-                let s = choose_scale(x, &lv, &mids, lmax);
+                let s = choose_scale(x, col_w.map(|c| &c[gi * g..(gi + 1) * g]), &lv, &mids, lmax);
                 for (c, &v) in codes.iter_mut().zip(x) {
                     *c = nearest(v / s, &mids) as u8;
                 }
@@ -351,23 +360,73 @@ pub fn quantize(w: &[f32], rows: usize, cols: usize, p: QParams) -> QTensor {
 /// (so they no longer inflate their group's scale) and stored exactly as sparse corrections
 /// (at most `max_frac` of all weights, largest first). `sigma <= 0` disables this.
 pub fn quantize_with_outliers(w: &[f32], rows: usize, cols: usize, p: QParams, sigma: f32, max_frac: f64) -> QTensor {
-    if sigma <= 0.0 {
-        return quantize(w, rows, cols, p);
+    quantize_aware(w, rows, cols, p, &Aware { sigma, max_frac, ..Default::default() }).0
+}
+
+/// Settings for [`quantize_aware`].
+#[derive(Clone, Default)]
+pub struct Aware<'a> {
+    /// |w| > sigma × RMS(tensor) -> exact exception (0 = off)
+    pub sigma: f32,
+    /// cap on sigma exceptions as a fraction of all weights
+    pub max_frac: f64,
+    /// RMS of the activations entering each input column (from calibration), len = cols
+    pub act: Option<&'a [f32]>,
+    /// columns whose activation RMS exceeds col_ratio × median are stored exactly ("massive activations")
+    pub col_ratio: f32,
+    /// at most this many protected columns per tensor
+    pub max_cols: usize,
+}
+
+/// Activation-aware encoding. Returns the tensor and the number of protected columns.
+/// 1. super weights (|w| > sigma·RMS) and whole columns that see massive activations are pulled
+///    out and stored exactly as sparse corrections (they also stop inflating their groups' scales);
+/// 2. the remaining weights are encoded with scales that minimise the activation-weighted error
+///    Σ_k E[x_k²]·(w_k - ŵ_k)², i.e. the expected error of the layer's *output*, not of the weights.
+pub fn quantize_aware(w: &[f32], rows: usize, cols: usize, p: QParams, a: &Aware) -> (QTensor, usize) {
+    let mut picks: Vec<usize> = Vec::new();
+    if a.sigma > 0.0 {
+        let rms = (w.par_iter().map(|&v| v as f64 * v as f64).sum::<f64>() / w.len() as f64).sqrt() as f32;
+        let thr = a.sigma * rms;
+        picks = w.par_iter().enumerate().filter(|(_, v)| v.abs() > thr).map(|(i, _)| i).collect();
+        let cap = ((w.len() as f64 * a.max_frac) as usize).max(16);
+        if picks.len() > cap {
+            picks.sort_by(|&x, &y| w[y].abs().partial_cmp(&w[x].abs()).unwrap());
+            picks.truncate(cap);
+        }
     }
-    let rms = (w.par_iter().map(|&v| v as f64 * v as f64).sum::<f64>() / w.len() as f64).sqrt() as f32;
-    let thr = sigma * rms;
-    let mut picks: Vec<usize> = w.par_iter().enumerate().filter(|(_, v)| v.abs() > thr).map(|(i, _)| i).collect();
-    let cap = ((w.len() as f64 * max_frac) as usize).max(16);
-    if picks.len() > cap {
-        picks.sort_by(|&a, &b| w[b].abs().partial_cmp(&w[a].abs()).unwrap());
-        picks.truncate(cap);
+    let mut col_w: Option<Vec<f32>> = None;
+    let mut n_cols = 0;
+    if let Some(act) = a.act {
+        assert_eq!(act.len(), cols, "activation stats length != cols");
+        let mut sorted = act.to_vec();
+        sorted.sort_by(|x, y| x.partial_cmp(y).unwrap());
+        let med = sorted[cols / 2].max(1e-12);
+        let mut massive: Vec<usize> = (0..cols).filter(|&c| a.col_ratio > 0.0 && act[c] > a.col_ratio * med).collect();
+        massive.sort_by(|&x, &y| act[y].partial_cmp(&act[x]).unwrap());
+        massive.truncate(a.max_cols);
+        n_cols = massive.len();
+        for &c in &massive {
+            picks.extend((0..rows).map(|r| r * cols + c));
+        }
+        // error weights E[x_k^2], normalised; protected columns are exact, so weight 0
+        let mean_sq = act.iter().map(|v| v * v).sum::<f32>() / cols as f32;
+        let mut cw: Vec<f32> = act.iter().map(|v| (v * v / mean_sq.max(1e-30)).max(1e-6)).collect();
+        for &c in &massive {
+            cw[c] = 0.0;
+        }
+        col_w = Some(cw);
     }
     picks.sort_unstable();
+    picks.dedup();
+    if picks.is_empty() && col_w.is_none() {
+        return (quantize(w, rows, cols, p), 0);
+    }
     let mut w2 = w.to_vec();
     for &i in &picks {
         w2[i] = 0.0;
     }
-    let mut q = quantize(&w2, rows, cols, p);
+    let mut q = quantize_weighted(&w2, rows, cols, p, col_w.as_deref());
     // corrections relative to whatever the dense part decodes to at that position -> exact
     let lv = to_f32(&q.levels);
     let (g, ng, wpg) = (p.group as usize, q.n_groups(), q.words_per_group());
@@ -386,7 +445,25 @@ pub fn quantize_with_outliers(w: &[f32], rows: usize, cols: usize, p: QParams, s
         o.runs[n - 1] = o.cols.len() as u32;
     }
     q.outliers = o;
-    q
+    (q, n_cols)
+}
+
+/// Output-relevant SQNR in dB: error and signal weighted by E[x_k^2] of each input column,
+/// i.e. ≈ SQNR of the layer's output on calibration-like inputs.
+pub fn sqnr_act(w: &[f32], q: &QTensor, act: &[f32]) -> f64 {
+    let a2: Vec<f64> = act.iter().map(|&v| v as f64 * v as f64).collect();
+    let (sig, err) = (0..q.rows)
+        .into_par_iter()
+        .map(|r| {
+            let mut row = vec![0f32; q.cols];
+            q.decode_row(r, &mut row);
+            let x = &w[r * q.cols..(r + 1) * q.cols];
+            let s: f64 = x.iter().zip(&a2).map(|(&v, a)| a * (v as f64).powi(2)).sum();
+            let e: f64 = x.iter().zip(&row).zip(&a2).map(|((&v, &d), a)| a * ((v - d) as f64).powi(2)).sum();
+            (s, e)
+        })
+        .reduce(|| (0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
+    10.0 * (sig / err.max(1e-300)).log10()
 }
 
 /// (SQNR in dB, relative RMS error) of a quantised tensor against the original.

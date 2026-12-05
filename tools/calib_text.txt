@@ -1,0 +1,19 @@
+To make a simple tomato sauce, warm two spoons of olive oil in a wide pan, add a chopped onion and a pinch of salt, and let it soften slowly for about ten minutes. Add garlic, cook it for one more minute, then pour in a can of crushed tomatoes. Let the sauce bubble gently until it thickens, taste it, and adjust the seasoning with salt, pepper, or a little sugar if the tomatoes are sour.
+
+The river begins as melting snow high in the mountains. It runs through narrow valleys, past small villages and old stone bridges, before it widens on the plains and slows down. Farmers use its water for their fields, and cities further south depend on it for drinking water. In dry summers the level drops so much that boats can no longer travel on it.
+
+def merge_sorted(a, b):
+    result = []
+    i = j = 0
+    while i < len(a) and j < len(b):
+        if a[i] <= b[j]:
+            result.append(a[i]); i += 1
+        else:
+            result.append(b[j]); j += 1
+    return result + a[i:] + b[j:]
+
+"Are you coming to the meeting tomorrow?" asked Maria. "I think so," said Tom, "but my train arrives at nine, so I might be a few minutes late. Could you save me a seat near the door?" Maria laughed and promised she would. Later that evening they compared notes on the budget, the new office plan, and the list of questions for the director.
+
+In 1969 the first humans landed on the Moon. The mission required years of planning, thousands of engineers, and computers far weaker than a modern phone. Since then, space agencies have sent probes to every planet in the solar system, landed robots on Mars, and built a station where astronauts live and work for months at a time.
+
+Photosynthesis lets plants turn light, water, and carbon dioxide into sugar and oxygen. The process happens in the chloroplasts, where chlorophyll absorbs mostly red and blue light and reflects green, which is why leaves look green to us.

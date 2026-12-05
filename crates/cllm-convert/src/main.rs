@@ -22,6 +22,8 @@ struct Opts {
     codebook: Codebook,
     dense: bool,
     outlier_sigma: f32,
+    col_ratio: f32,
+    max_cols: usize,
 }
 
 fn usage() -> ! {
@@ -30,13 +32,16 @@ fn usage() -> ! {
          --bits       bits per weight index for transformer layers (2..8)\n\
          --head-bits  bits for the sensitive embedding / lm_head tables\n\
          --dense      store 2-D weights as plain fp16 (exact; used for verification)\n\
-         --outlier-sigma S  store weights with |w| > S x RMS exactly as sparse exceptions (default 12, 0 = off)"
+         --outlier-sigma S  store weights with |w| > S x RMS exactly as sparse exceptions (default 12, 0 = off)\n\
+         activation-aware mode (when the exporter was given --act FILE from tools/calibrate.py):\n\
+         --col-ratio R      input columns with activation RMS > R x median are stored exactly (default 16)\n\
+         --max-cols N       at most N such columns per tensor (default 8)"
     );
     std::process::exit(2)
 }
 
 fn parse() -> Opts {
-    let mut o = Opts { out: String::new(), bits: 4, head_bits: 6, group: 64, codebook: Codebook::Km, dense: false, outlier_sigma: 12.0 };
+    let mut o = Opts { out: String::new(), bits: 4, head_bits: 6, group: 64, codebook: Codebook::Km, dense: false, outlier_sigma: 12.0, col_ratio: 16.0, max_cols: 8 };
     let a: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
     while i < a.len() {
@@ -48,6 +53,8 @@ fn parse() -> Opts {
             "--group" => o.group = v().parse().unwrap_or_else(|_| usage()),
             "--codebook" => o.codebook = v().parse().unwrap_or_else(|e| panic!("{e}")),
             "--outlier-sigma" => o.outlier_sigma = v().parse().unwrap_or_else(|_| usage()),
+            "--col-ratio" => o.col_ratio = v().parse().unwrap_or_else(|_| usage()),
+            "--max-cols" => o.max_cols = v().parse().unwrap_or_else(|_| usage()),
             "--dense" => {
                 o.dense = true;
                 i += 1;
@@ -81,6 +88,8 @@ fn main() {
     // per-tensor report rows: (name, params, stored bits, sqnr dB or inf for exact)
     let mut rows: Vec<(String, usize, f64, f64)> = Vec::new();
     let mut n_outliers = 0usize;
+    let mut n_prot_cols = 0usize;
+    let mut act_db: Vec<(f64, f64)> = Vec::new();
     loop {
         let mut lb = [0u8; 4];
         if inp.read_exact(&mut lb).is_err() {
@@ -102,6 +111,12 @@ fn main() {
                 inp.read_exact(&mut data).expect("payload");
                 let x = to_f32(h["dtype"].as_str().unwrap(), &data);
                 drop(data);
+                // optional calibration stats: RMS of the activations entering each input column
+                let act: Option<Vec<f32>> = h["act_nbytes"].as_u64().map(|n| {
+                    let mut b = vec![0u8; n as usize];
+                    inp.read_exact(&mut b).expect("act payload");
+                    to_f32("F32", &b)
+                });
                 let t = Instant::now();
                 let n: usize = shape.iter().product();
                 if shape.len() == 1 {
@@ -118,13 +133,20 @@ fn main() {
                     let (r, c) = (shape[0], shape[1..].iter().product());
                     // the embedding is a row lookup (no matmul), so it gets no sparse exceptions
                     let sigma = if name.contains("embed_tokens") { 0.0 } else { o.outlier_sigma };
-                    let q = quant::quantize_with_outliers(&x, r, c, QParams { bits, group: o.group, codebook: o.codebook }, sigma, 1e-3);
+                    let aw = quant::Aware { sigma, max_frac: 1e-3, act: act.as_deref(), col_ratio: o.col_ratio, max_cols: o.max_cols };
+                    let (q, n_cols) = quant::quantize_aware(&x, r, c, QParams { bits, group: o.group, codebook: o.codebook }, &aw);
                     let (db, _) = quant::sqnr(&x, &q);
+                    let adb = act.as_deref().map(|a| quant::sqnr_act(&x, &q, a));
                     w.add_q(&name, &q, db).unwrap();
                     n_outliers += q.outliers.len();
+                    n_prot_cols += n_cols;
+                    if let Some(v) = adb {
+                        act_db.push((v, n as f64));
+                    }
                     eprintln!(
-                        "{name:<48} {r:>6}x{c:<6} q{bits} {:.3} b/w  SQNR {db:5.2} dB  exceptions {:>5}  {:.1}s",
+                        "{name:<48} {r:>6}x{c:<6} q{bits} {:.3} b/w  SQNR {db:5.2} dB{}  exceptions {:>6} ({n_cols} cols)  {:.1}s",
                         q.bits_per_weight(),
+                        adb.map(|v| format!(" (act-weighted {v:5.2})")).unwrap_or_default(),
                         q.outliers.len(),
                         t.elapsed().as_secs_f64()
                     );
@@ -151,6 +173,9 @@ fn main() {
         "dense": o.dense,
         "bits": o.bits, "head_bits": o.head_bits, "group": o.group, "codebook": o.codebook,
         "outlier_sigma": o.outlier_sigma, "outliers": n_outliers,
+        "act_aware": !act_db.is_empty(), "protected_cols": n_prot_cols,
+        "mean_act_sqnr_db": if act_db.is_empty() { Value::Null } else {
+            (act_db.iter().map(|(d, n)| d * n).sum::<f64>() / act_db.iter().map(|(_, n)| n).sum::<f64>()).into() },
         "params": all_params,
         "bits_per_weight": all_bits / all_params.max(1) as f64,
         "mean_sqnr_db": if q.is_empty() { Value::Null } else { mean_db.into() },
@@ -165,7 +190,10 @@ fn main() {
     if let Some(wr) = worst {
         println!("weight SQNR       {mean_db:.2} dB mean (param-weighted); worst: {} {:.2} dB", wr.0, wr.3);
     }
-    println!("exact exceptions  {n_outliers} weights (|w| > {} x RMS, stored as sparse corrections)", o.outlier_sigma);
+    println!("exact exceptions  {n_outliers} weights (|w| > {} x RMS + {n_prot_cols} massive-activation columns)", o.outlier_sigma);
+    if !act_db.is_empty() {
+        println!("activation-aware  yes; mean act-weighted SQNR {:.2} dB", meta["mean_act_sqnr_db"].as_f64().unwrap_or(0.0));
+    }
     println!("time              {:.1} s", t0.elapsed().as_secs_f64());
     let mut rec = meta;
     rec["file"] = o.out.clone().into();

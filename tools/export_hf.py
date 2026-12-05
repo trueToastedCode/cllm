@@ -49,7 +49,13 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("hf_dir")
     ap.add_argument("--layers", type=int, default=None)
+    ap.add_argument("--act", default=None, help="activation stats from tools/calibrate.py (activation-aware compression)")
     a = ap.parse_args()
+    act = None
+    if a.act:
+        import numpy as np
+
+        act = np.load(a.act)
     d = find_dir(a.hf_dir)
     cfg = load_config(d)
     n_layers = cfg["num_hidden_layers"] if a.layers is None else min(a.layers, cfg["num_hidden_layers"])
@@ -71,7 +77,12 @@ def main():
         if t.dtype not in DTYPES:
             t = t.float()
         b = t.view(torch.uint8).numpy().tobytes()
-        emit(out, {"kind": "tensor", "name": k, "dtype": DTYPES[t.dtype], "shape": list(t.shape), "nbytes": len(b)}, b)
+        hdr = {"kind": "tensor", "name": k, "dtype": DTYPES[t.dtype], "shape": list(t.shape), "nbytes": len(b)}
+        if act is not None and k in act.files:
+            ab = act[k].astype("<f4").tobytes()
+            hdr["act_nbytes"] = len(ab)
+            b += ab
+        emit(out, hdr, b)
         print(f"[export {i + 1}/{len(names)}] {k}", file=sys.stderr, flush=True)
     emit(out, {"kind": "end"})
     out.flush()
