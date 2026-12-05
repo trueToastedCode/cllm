@@ -1,6 +1,6 @@
 [package]
 name = "cllm"
-description = "Reusable building blocks for model-specific LLM programs on Apple Silicon (Metal)"
+description = "Reusable building blocks for model-specific LLM programs on Apple Silicon and other Metal GPUs"
 version.workspace = true
 edition.workspace = true
 

@@ -1,13 +1,16 @@
 # claude-llm
 
-A from-scratch toolkit for **model-specific LLM programs** on Apple Silicon, with our own
-compressed weight format. Rust + Metal, no ML framework at runtime.
+A from-scratch toolkit for **model-specific LLM programs** on Apple Silicon (and Intel Macs /
+Hackintoshes with AMD GPUs, see below), with our own compressed weight format. Rust + Metal, no ML
+framework at runtime.
 
 - `crates/cllm` — **the framework** (grows over time, reused by every model program)
   - `quant.rs` — our number format: per-group fp16 scale + 2–8-bit index into a learned codebook,
     bit-planar packing, sparse exact exceptions, activation-aware encoder
   - `format.rs` — the `.cq` model file (16 KiB-aligned blobs → mmap → zero-copy Metal buffers)
-  - `gpu.rs` — thin Metal layer (objc2-metal); `kernels.metal` — all GPU kernels
+  - `gpu.rs` — thin Metal layer (objc2-metal): detects GPU capabilities, compiles `kernels.metal`
+    (all GPU kernels) with matching preprocessor macros, per-device tuning (`Tune`), buffers
+  - `mem.rs` — memory planner (weights / KV cache / activations vs the GPU's budget)
   - `ops.rs` — GPU ops: compressed mat×vec (decode) and mat×mat (prefill), exceptions, embedding,
     RMSNorm, RoPE + KV cache, causal attention, SwiGLU, residual add
   - `tokenizer.rs`, `sampler.rs`, `cpu.rs` (reference ops for tests), `bench.rs` (results log)
@@ -66,6 +69,7 @@ message. Options: `--temp 0.7` (0 = deterministic), `--n 512` (max answer length
 | quality vs Hugging Face (full model) | `.venv/bin/python tools/verify.py --hf $HF --model FILE [--split]` |
 | largest weights and how a file stores them | `.venv/bin/python tools/outliers.py $HF FILE...` |
 | everything measured so far | `.venv/bin/python tools/report.py` |
+| compare two `eval` logits files (no numpy needed) | `python3 tools/compare_logits.py A.f32 REF.f32` |
 
 Every convert / bench / run / verify appends a JSON line (with git revision) to `results/history.jsonl`.
 
@@ -77,6 +81,71 @@ also runs those modules on our *decompressed* weights (decoded by `tools/cq.py`,
 decoder), which separates **engine error** (our Metal code vs transformers on identical weights) from
 **compression error** (the cost of the number format). Calibration uses a different text
 (`tools/calib_text.txt`) so the quality numbers are not tuned on the test text.
+
+## Hackintosh / AMD GPUs
+
+The same code runs on Intel Macs with an AMD GPU (tested: Hackintosh, RX 5700 XT 8 GB, macOS 15.7).
+Nothing is selected at compile time: `Gpu::new` asks Metal what the GPU can do and compiles the
+kernels for it (`cllm-llama info` prints what it found).
+
+**Requirements:** macOS 15 with a Metal 3 AMD GPU, Xcode Command Line Tools, Rust (rustup).
+`cargo build --release` as above; Python is only needed for converting / verifying (do that on a
+Mac with enough RAM and copy the `.cq` file over).
+
+**What differs from Apple Silicon**
+
+| | Apple Silicon (unchanged) | AMD / other GPUs |
+|---|---|---|
+| prefill GEMM `qmm` | simdgroup_matrix 8x8 MMA (Apple7+) | portable tiled GEMM in threadgroup memory (same 64x32 tile, 4x4 per thread) |
+| SIMD width | compile-time 32 | read at runtime (`[[threads_per_simdgroup]]`), host uses the pipeline's `threadExecutionWidth` |
+| decode `qmv` (`gpu::Tune`) | 4 rows/simdgroup, 256 threads, full unroll | 2 rows/simdgroup, 64 threads, unroll 8 (swept on the 5700 XT) |
+| weights | zero-copy views of the mmap'd file | copied into VRAM (private buffers) at load, via blits |
+| KV cache, activations | shared memory | VRAM |
+| embedding table | zero-copy | stays in system RAM (one row per token is read) |
+| memory budget | warning if exceeded (paging) | must fit: error with the largest `--ctx` that fits, or `--host-layers N\|auto` |
+
+**Measured on the RX 5700 XT** (q3a 13B, `llava13b-q3a.cq`, 5.44 GB; M1 numbers for comparison)
+
+| | RX 5700 XT | M1 |
+|---|---|---|
+| memory bandwidth (bench probe) | 444.6 GB/s (99% of 448 spec) | 52 GB/s in the q3a bench (68 spec) |
+| decode | **28.1-28.6 tok/s** (35 ms/tok) | 5.2 tok/s |
+| decode kernels, q3 / q6 (lm_head) | 136-169 GB/s (31-38% of peak) / 332 GB/s (75%) | |
+| prompt prefill | 78 tok/s (679-token prompt), 67 tok/s (45 tokens) | ~24 tok/s (q4a) |
+| prefill GEMM (32 tokens) | 2.6-3.0 TFLOP/s | |
+| `eval` 128 tokens | 88.8 tok/s batched | |
+| load (weights -> VRAM) | 3-5 s from the file cache, ~14 s cold | |
+| batched vs token-by-token logits | 1.0e-4 mean relative L2, top-1 128/128 | |
+
+What fits in 8 GB (usable 8.04 GB = Metal budget 8.57 GB minus a 512 MiB reserve for displays and
+driver; measured: full speed with 7.99 GB allocated, 20% slower at 8.41 GB, 2.6x slower at
+8.83 GB): q3a with `--ctx` up to 3072 runs fully in VRAM; `--ctx 4096` needs `--host-layers 5`
+(those 0.65 GB are read over PCIe every token: 11 tok/s). For q4a (7.03 GB) run
+`cllm-llama info -m work/llava13b-q4a.cq`, which prints which `--ctx` fits (by the same arithmetic
+about ctx 1024 fits, 2048 needs a few `--host-layers`).
+
+**Why decode is at ~35% of the roofline and not more.** Removing work from the kernel one piece at a
+time (experiment macros, not committed): codebook lookup and code extraction cost ~nothing; the
+float32 activation loads cost ~25% (4 bytes of `x` per weight per row vs 0.42 bytes of weights);
+the rest is memory latency per lane (each lane processes 2-3 groups per row, one after another).
+4 rows per simdgroup or 2 groups per lane in flight both lose occupancy on RDNA. Next steps would
+be half-precision activations in the mat x vec, or a layout where a simdgroup streams a row with
+fewer, larger loads.
+
+**Knobs (environment variables, for experiments)**
+
+| variable | effect |
+|---|---|
+| `CLLM_TUNE=qmv_rmax=2,qmv_tg=64,qmv_unroll=8` | override `gpu::Tune` (kernels and host stay consistent) |
+| `CLLM_PORTABLE=1` | force the portable kernels + runtime SIMD width (also on Apple GPUs, to test them there) |
+| `CLLM_VRAM_RESERVE_MB=512` | VRAM kept free by the memory planner (discrete GPUs) |
+| `CLLM_MSL_DEFINES=NAME=VALUE,...` | extra preprocessor macros for `kernels.metal` |
+
+**Known issue worked around:** the macOS 15 AMD shader compiler miscompiles the fully unrolled
+`qmv` for 2-bit / group 128 (row 1 of every 4 wrong). Off Apple the inner loop is unrolled at most
+8x (`Tune::qmv_unroll`, must stay <= 16); `qmv_matches_cpu_all_formats` catches it. The 5700 XT
+runs Metal kernels 32 wide; the 64-wide code path (`RED_N`, runtime `SW`) is implemented but has
+not run on a 64-wide GPU yet.
 
 ## The number format (what makes it work)
 

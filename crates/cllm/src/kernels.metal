@@ -84,14 +84,9 @@ template<uint WPG> constexpr uint qmv_r() { return qmv_r0<WPG>() < QMV_RMAX ? qm
 
 // Load one group's packed words with the widest aligned vector loads (16 B, else 8 B).
 // A group starts at a multiple of WPG*4 bytes, so uint4 needs WPG%4==0 and uint2 WPG%2==0.
-#ifndef QMV_SCALAR_LOAD
-#define QMV_SCALAR_LOAD 0
-#endif
 template<uint WPG>
 inline void load_words(device const uint* wr, thread uint* w) {
-    if (QMV_SCALAR_LOAD) {
-        for (uint i = 0; i < WPG; i++) w[i] = wr[i];
-    } else if (WPG % 4u == 0u) {
+    if (WPG % 4u == 0u) {
         device const uint4* v = (device const uint4*)wr;
         for (uint i = 0; i < WPG / 4u; i++) {
             const uint4 t = v[i];
