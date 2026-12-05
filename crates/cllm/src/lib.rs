@@ -15,6 +15,7 @@ pub mod bench;
 pub mod cpu;
 pub mod format;
 pub mod gpu;
+pub mod mem;
 pub mod ops;
 pub mod quant;
 pub mod sampler;

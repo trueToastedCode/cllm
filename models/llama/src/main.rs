@@ -5,7 +5,9 @@
 //!   chat     -m FILE [--temp 0.7] [--n 512] [--ctx 2048] [--system TEXT] [--quiet]
 //!            interactive multi-turn chat (/reset, /stats, /quit); history stays in the KV cache
 //!   check    -m FILE                         GPU kernels vs CPU decode on this file's tensors
-//!   info     -m FILE                         model + GPU summary
+//!   (all loading commands) [--host-layers N|auto]  discrete GPUs: keep the last N layers' weights
+//!            in system RAM when the model + KV cache does not fit in VRAM (slower)
+//!   info     -m FILE                         model + GPU summary, which --ctx fits in GPU memory
 //!   run      -m FILE -p TEXT [-n 128] [--temp 0] [--raw] [--ctx 1024]   generate text + speed stats
 //!   bench    -m FILE [--tokens 32]           bandwidth roofline, per-kernel GB/s, decode tok/s
 //!   eval     -m FILE --tokens 1,2,3 | --tokens-file F  --out LOGITS   logits for verification
@@ -13,7 +15,8 @@
 
 use cllm::bench::{self, gb, median};
 use cllm::format::ModelFile;
-use cllm::gpu::{Buf, Cmd, Gpu};
+use cllm::gpu::{Buf, Caps, Cmd, Gpu};
+use cllm::mem::MemPlan;
 use cllm::ops::{self, Place, Weight, WeightLoader};
 use cllm::sampler::Sampler;
 use cllm::tokenizer::Tokenizer;
@@ -92,22 +95,138 @@ struct Llama {
     tokens: Buf,
     logits: Buf,
     ctx: usize,
+    plan: MemPlan,
     mf: ModelFile, // last: weight buffers point into this mmap
 }
 
+/// `--host-layers`: transformer layers whose weights stay in system RAM (discrete GPUs only).
+#[derive(Clone, Copy, PartialEq)]
+enum HostLayers {
+    /// none; fail with suggestions if the model does not fit
+    Off,
+    /// as few as needed to fit
+    Auto,
+    N(usize),
+}
+
+impl HostLayers {
+    fn from_args(a: &Args) -> HostLayers {
+        match a.get("host-layers", "host-layers").map(|s| s.as_str()) {
+            None => HostLayers::Off,
+            Some("auto") => HostLayers::Auto,
+            Some(v) => HostLayers::N(v.parse().unwrap_or_else(|_| die("--host-layers takes a number or 'auto'"))),
+        }
+    }
+}
+
+/// Activation bytes (all batch buffers in `Acts`).
+fn act_bytes(cfg: &Cfg) -> u64 {
+    (BATCH * (7 * cfg.dim + 2 * cfg.ffn) * 4) as u64
+}
+
+fn kv_bytes(cfg: &Cfg, ctx: usize) -> u64 {
+    (2 * cfg.n_layers * ctx * cfg.dim * 2) as u64
+}
+
+/// Padded bytes of the tensors of layer `i` and of everything outside the layers.
+fn layer_bytes(mf: &ModelFile, cfg: &Cfg) -> (Vec<u64>, u64) {
+    let mut per = vec![0u64; cfg.n_layers];
+    let mut other = 0u64;
+    for (name, e) in &mf.index.tensors {
+        let layer = name.strip_prefix("model.layers.").and_then(|r| r.split('.').next()).and_then(|n| n.parse::<usize>().ok());
+        match layer {
+            Some(i) if i < cfg.n_layers => per[i] += e.padded,
+            _ => other += e.padded,
+        }
+    }
+    (per, other)
+}
+
+/// What goes where for `ctx` tokens with the last `host` layers in system RAM. The embedding
+/// table is always read in place (one row per token), so it never takes VRAM.
+fn plan_for(caps: &Caps, mf: &ModelFile, cfg: &Cfg, ctx: usize, host: usize, extra: &[(&str, u64)]) -> MemPlan {
+    let (per, _) = layer_bytes(mf, cfg);
+    let pad = |n: &str| mf.index.tensors.get(n).map(|e| e.padded).unwrap_or(0);
+    let mut p = MemPlan::new(caps);
+    let split = cfg.n_layers - host.min(cfg.n_layers);
+    let dev_layers: u64 = per[..split].iter().sum();
+    p.device("weights", dev_layers + pad("model.norm.weight") + pad("lm_head.weight"));
+    p.device(&format!("KV cache (ctx {ctx})"), kv_bytes(cfg, ctx));
+    p.device("activations", act_bytes(cfg));
+    for (w, b) in extra {
+        p.device(w, *b);
+    }
+    if caps.unified {
+        p.device("embedding", pad("model.embed_tokens.weight"));
+    } else {
+        p.host("embedding", pad("model.embed_tokens.weight"));
+        if host > 0 {
+            p.host(&format!("{} layers", cfg.n_layers - split), per[split..].iter().sum());
+        }
+    }
+    p
+}
+
+/// Decide the plan for this device or exit with a helpful message.
+fn plan_or_die(gpu: &Gpu, mf: &ModelFile, cfg: &Cfg, ctx: usize, hl: HostLayers, extra: &[(&str, u64)]) -> (MemPlan, usize) {
+    let caps = &gpu.caps;
+    let mk = |host: usize| plan_for(caps, mf, cfg, ctx, host, extra);
+    if caps.unified {
+        let p = mk(0);
+        if !p.fits() {
+            eprintln!("warning: {} exceeds the GPU working-set budget; expect paging (try a smaller --ctx)", p.report());
+        }
+        return (p, 0);
+    }
+    let host = match hl {
+        HostLayers::N(n) => n.min(cfg.n_layers),
+        HostLayers::Auto => (0..=cfg.n_layers).find(|&h| mk(h).fits()).unwrap_or(cfg.n_layers),
+        HostLayers::Off => 0,
+    };
+    let p = mk(host);
+    if p.fits() {
+        return (p, host);
+    }
+    // explain and suggest
+    let mut msg = format!("model does not fit on {}:
+  {}
+", caps.name, p.report());
+    let fixed = p.device_total() - kv_bytes(cfg, ctx);
+    let per_tok = kv_bytes(cfg, 1);
+    if p.available() > fixed + 256 * per_tok {
+        let max_ctx = ((p.available() - fixed) / per_tok / 256 * 256) as usize;
+        msg += &format!("  -> use --ctx {max_ctx} or less
+");
+    }
+    if let Some(h) = (host + 1..=cfg.n_layers).find(|&h| mk(h).fits()) {
+        msg += &format!("  -> or keep {h} layers in system RAM (slower, read over PCIe every token): --host-layers {h} (or auto)
+");
+    }
+    die(msg.trim_end())
+}
+
+
 impl Llama {
-    fn load(path: &str, ctx: usize) -> Llama {
+    /// Load with `-m`, `--ctx` (default `ctx`) and `--host-layers` from the command line.
+    fn load_args(a: &Args, ctx: usize) -> Llama {
+        Self::load(&a.req("model", "m"), a.num("ctx", "c", ctx), HostLayers::from_args(a), &[])
+    }
+
+    /// `extra`: additional device allocations the command will make (for the memory plan).
+    fn load(path: &str, ctx: usize, hl: HostLayers, extra: &[(&str, u64)]) -> Llama {
         let t = Instant::now();
         let mf = ModelFile::open(path).unwrap_or_else(|e| die(&e));
         let gpu = Gpu::new();
         let cfg = Cfg::from(&mf.index.config);
         let tok = Tokenizer::from_json(&mf.index.tokenizer).unwrap_or_else(|e| die(&e));
         let ctx = ctx.min(ops::MAX_CTX);
+        let (plan, host) = plan_or_die(&gpu, &mf, &cfg, ctx, hl, extra);
+        let split = cfg.n_layers - host;
         let mut ld = WeightLoader::new(&gpu, &mf);
-        let mut w = |n: &str| ld.load(n, Place::Device);
         let layers = (0..cfg.n_layers)
             .map(|i| {
-                let mut p = |s: &str| w(&format!("model.layers.{i}.{s}.weight"));
+                let place = if i < split { Place::Device } else { Place::Host };
+                let mut p = |s: &str| ld.load(&format!("model.layers.{i}.{s}.weight"), place);
                 Layer {
                     attn_norm: p("input_layernorm"),
                     wq: p("self_attn.q_proj"),
@@ -121,7 +240,8 @@ impl Llama {
                 }
             })
             .collect();
-        let (embed, norm, head) = (w("model.embed_tokens.weight"), w("model.norm.weight"), w("lm_head.weight"));
+        let embed = ld.load("model.embed_tokens.weight", Place::Host);
+        let (norm, head) = (ld.load("model.norm.weight", Place::Device), ld.load("lm_head.weight", Place::Device));
         ld.finish();
         let f = |n: usize| gpu.alloc_dev(n * 4 * BATCH);
         let a = Acts { x: f(cfg.dim), xb: f(cfg.dim), q: f(cfg.dim), k: f(cfg.dim), v: f(cfg.dim), att: f(cfg.dim), ao: f(cfg.dim), hb: f(cfg.ffn), hb2: f(cfg.ffn) };
@@ -129,7 +249,8 @@ impl Llama {
         let vc = (0..cfg.n_layers).map(|_| gpu.alloc_dev(ctx * cfg.dim * 2)).collect();
         let (tokens, logits) = (gpu.alloc(ctx * 4), gpu.alloc(cfg.vocab * 4));
         eprintln!("loaded {path} in {:.2}s  ({} layers, dim {}, {})", t.elapsed().as_secs_f64(), cfg.n_layers, cfg.dim, gpu.info());
-        Llama { gpu, cfg, tok, embed, layers, norm, head, a, kc, vc, tokens, logits, ctx, mf }
+        eprintln!("memory: {}", plan.report());
+        Llama { gpu, cfg, tok, embed, layers, norm, head, a, kc, vc, tokens, logits, ctx, plan, mf }
     }
 
     /// Bytes of weights the GPU reads per generated token (the number that bounds speed).
@@ -139,7 +260,7 @@ impl Llama {
     }
 
     fn kv_bytes(&self) -> usize {
-        2 * self.cfg.n_layers * self.ctx * self.cfg.dim * 2
+        kv_bytes(&self.cfg, self.ctx) as usize
     }
 
     fn set_token(&self, pos: usize, id: u32) {
@@ -271,7 +392,7 @@ impl Args {
 const VICUNA_SYSTEM: &str = "A chat between a curious human and an artificial intelligence assistant. The assistant gives helpful, detailed, and polite answers to the human's questions.";
 
 fn cmd_run(a: &Args) {
-    let m = Llama::load(&a.req("model", "m"), a.num("ctx", "c", 1024));
+    let m = Llama::load_args(a, 1024);
     let prompt = a.req("prompt", "p");
     let n: usize = a.num("n", "n", 128);
     let text = if a.flag("raw") { prompt.clone() } else { format!("{VICUNA_SYSTEM} USER: {prompt} ASSISTANT:") };
@@ -326,7 +447,7 @@ fn cmd_run(a: &Args) {
 /// Interactive multi-turn chat (Vicuna v1.1 template). The conversation lives in the KV cache:
 /// each turn only prefills the new user message, then streams the answer until </s>.
 fn cmd_chat(a: &Args) {
-    let m = Llama::load(&a.req("model", "m"), a.num("ctx", "c", 2048));
+    let m = Llama::load_args(a, 2048);
     let max_new: usize = a.num("n", "n", 512);
     let mut sampler = Sampler::new(a.num("temp", "t", 0.7), a.num("top-p", "top-p", 0.9), a.num("seed", "s", cllm::bench::unix_time()));
     let system = a.get("system", "system").cloned().unwrap_or_else(|| VICUNA_SYSTEM.to_string());
@@ -401,10 +522,13 @@ fn cmd_chat(a: &Args) {
 }
 
 fn cmd_bench(a: &Args) {
-    let m = Llama::load(&a.req("model", "m"), a.num("ctx", "c", 512));
+    let m = Llama::load_args(a, 512);
     let g = &m.gpu;
-    println!("\n== 1. memory bandwidth roofline (GPU reading a 1 GiB buffer)");
-    let big = g.alloc_dev(1 << 30);
+    // bandwidth probe: 1 GiB, or what is left of the device budget (>= 64 MiB)
+    let left = m.plan.available().saturating_sub(m.plan.device_total());
+    let probe = (left.min(1 << 30) as usize / (16 << 20) * (16 << 20)).max(64 << 20);
+    println!("\n== 1. memory bandwidth roofline (GPU reading a {:.2} GB buffer)", probe as f64 / 1e9);
+    let big = g.alloc_dev(probe);
     let sink = g.alloc(16);
     let mut best = 0f64;
     for _ in 0..5 {
@@ -475,7 +599,7 @@ fn read_tokens(a: &Args) -> Vec<u32> {
 
 fn cmd_eval(a: &Args) {
     let ids = read_tokens(a);
-    let m = Llama::load(&a.req("model", "m"), ids.len().max(16));
+    let m = Llama::load(&a.req("model", "m"), ids.len().max(16), HostLayers::from_args(a), &[]);
     let v = m.cfg.vocab;
     // --batch 1 forces the token-by-token (decode) path; default uses batched prefill kernels
     let chunk: usize = a.num("batch", "batch", BATCH).clamp(1, BATCH);
@@ -518,13 +642,28 @@ fn cmd_info(a: &Args) {
     for (k, (n, b)) in kinds {
         println!("tensors   {n:>4} x {k:<16} {:.2} GB", gb(b as f64));
     }
-    println!("gpu       {}", Gpu::new().info());
+    let gpu = Gpu::new();
+    println!("gpu       {}", gpu.info());
+    for ctx in [512, 1024, 2048, 4096] {
+        let p = plan_for(&gpu.caps, &mf, &c, ctx, 0, &[]);
+        let verdict = if p.fits() {
+            "fits".to_string()
+        } else if gpu.caps.unified {
+            "over budget (paging)".to_string()
+        } else {
+            match (1..=c.n_layers).find(|&h| plan_for(&gpu.caps, &mf, &c, ctx, h, &[]).fits()) {
+                Some(h) => format!("needs --host-layers {h}"),
+                None => "does not fit".to_string(),
+            }
+        };
+        println!("ctx {ctx:<5} {:.2} GB of {:.2} GB usable: {verdict}", p.device_total() as f64 / 1e9, p.available() as f64 / 1e9);
+    }
 }
 
 /// GPU kernels vs CPU decode on the REAL tensors of this file (first and last rows of each
 /// weight kind, decode path and batched prefill path).
 fn cmd_check(a: &Args) {
-    let m = Llama::load(&a.req("model", "m"), 64);
+    let m = Llama::load(&a.req("model", "m"), 64, HostLayers::from_args(a), &[]);
     let g = &m.gpu;
     let names = ["model.layers.0.self_attn.q_proj.weight", "model.layers.0.mlp.gate_proj.weight", "model.layers.0.mlp.down_proj.weight", "lm_head.weight"];
     let ws = [&m.layers[0].wq, &m.layers[0].gate, &m.layers[0].down, &m.head];
