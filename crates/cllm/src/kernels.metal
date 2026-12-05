@@ -277,11 +277,12 @@ kernel void qmm(QMM_ARGS) {
     }
 }
 #else
-// Portable version (any Metal GPU, any SIMD width): same tile and dispatch as above, plain
-// threadgroup-memory GEMM. Tiles are stored k-major (wt[k][row], xs[k][tok]) so the inner loop
-// reads one float4 of 4 rows and one float2 of 2 tokens per k. Thread -> 4 rows x 2 tokens:
-// rq = tid % 16 (rows 4rq..4rq+3), tp = tid / 16 (tokens 2tp, 2tp+1); 16 x 16 = 256 threads.
-// WLD pads the weight tile rows (64 + 4 floats) to spread the decode writes over memory banks.
+// Portable version (any Metal GPU, any SIMD width): same 64-row x 32-token tile, plain
+// threadgroup-memory GEMM with MMP_TG = 128 threads (ops.rs MM_PORTABLE_TG). Tiles are stored
+// k-major (wt[k][row], xs[k][tok]) so per k each thread reads one float4 of 4 rows and one float4
+// of 4 tokens and does 16 FMAs: thread -> rows 4rq..4rq+3 (rq = tid % 16), tokens 4tq..4tq+3
+// (tq = tid / 16). WLD pads the weight tile rows to spread the decode writes over memory banks.
+#define MMP_TG 128u
 #define MM_WLD (MM_ROWS + 4u)
 template<uint B, uint G>
 kernel void qmm(QMM_ARGS) {
@@ -290,16 +291,17 @@ kernel void qmm(QMM_ARGS) {
     threadgroup float lut[NL];
     threadgroup float xs[MM_KC * MM_TOK];    //  8 KiB activation tile, xs[k * 32 + t]
     threadgroup float wt[MM_KC * MM_WLD];    // 17 KiB decoded weight tile, wt[k * WLD + r]
-    for (uint i = tid; i < NL; i += TG) lut[i] = float(CB[i]);
+    for (uint i = tid; i < NL; i += MMP_TG) lut[i] = float(CB[i]);
     const uint row0 = tg.x * MM_ROWS, t0 = tg.y * MM_TOK;
     const uint ng = K / G;
-    const uint rq = tid % 16u, tp = tid / 16u;
-    float4 acc0 = 0.0f, acc1 = 0.0f;   // rows 4rq..+3 for token 2tp, 2tp+1
-    const uint dr = tid >> 2, dk = (tid & 3u) * 16u;
+    const uint rq = tid % 16u, tq = tid / 16u;
+    float4 acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};   // acc[i] = rows 4rq..+3 for token 4tq + i
+    // decode assignment: thread -> (row dr, 32 consecutive k at dk); 32 divides every group size
+    const uint dr = tid >> 1, dk = (tid & 1u) * 32u;
     const uint wrow = min(row0 + dr, N - 1u);
     for (uint k0 = 0; k0 < K; k0 += MM_KC) {
         threadgroup_barrier(mem_flags::mem_threadgroup);  // lut ready / previous tiles consumed
-        for (uint i = tid; i < MM_TOK * MM_KC / 4u; i += TG) {
+        for (uint i = tid; i < MM_TOK * MM_KC / 4u; i += MMP_TG) {
             const uint t = i / (MM_KC / 4u), c4 = i % (MM_KC / 4u);
             float4 v = 0.0f;
             if (t0 + t < T) v = *(device const float4*)(x + (ulong)(t0 + t) * K + k0 + c4 * 4u);
@@ -312,25 +314,26 @@ kernel void qmm(QMM_ARGS) {
             const uint k = k0 + dk, g = k / G, j0 = k % G;
             device const uint* gw = W + ((ulong)wrow * ng + g) * WPG;
             const float s = float(S[(ulong)wrow * ng + g]);
-            for (uint j = 0; j < 16u; j++) wt[(dk + j) * MM_WLD + dr] = s * lut[code_dev<B, G>(gw, j0 + j)];
+            for (uint j = 0; j < 32u; j++) wt[(dk + j) * MM_WLD + dr] = s * lut[code_dev<B, G>(gw, j0 + j)];
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         #pragma unroll(8)
         for (uint k = 0; k < MM_KC; k++) {
             const float4 w4 = *(threadgroup const float4*)(wt + k * MM_WLD + rq * 4u);
-            const float2 x2 = *(threadgroup const float2*)(xs + k * MM_TOK + tp * 2u);
-            acc0 = fma(w4, float4(x2.x), acc0);
-            acc1 = fma(w4, float4(x2.y), acc1);
+            const float4 x4 = *(threadgroup const float4*)(xs + k * MM_TOK + tq * 4u);
+            acc[0] = fma(w4, float4(x4.x), acc[0]);
+            acc[1] = fma(w4, float4(x4.y), acc[1]);
+            acc[2] = fma(w4, float4(x4.z), acc[2]);
+            acc[3] = fma(w4, float4(x4.w), acc[3]);
         }
     }
     const uint r = row0 + rq * 4u;
-    const float4 accs[2] = {acc0, acc1};
-    for (uint i = 0; i < 2u; i++) {
-        const uint t = t0 + tp * 2u + i;
+    for (uint i = 0; i < 4u; i++) {
+        const uint t = t0 + tq * 4u + i;
         if (t >= T) break;
         device float* yr = y + (ulong)t * N + r;
         for (uint c = 0; c < 4u; c++)
-            if (r + c < N) yr[c] = accs[i][c];
+            if (r + c < N) yr[c] = acc[i][c];
     }
 }
 #endif

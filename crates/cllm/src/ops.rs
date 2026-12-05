@@ -17,6 +17,8 @@ fn simdgroups_per_tg(g: &Gpu, kernel: &str) -> usize {
 const MM_ROWS: usize = 64;
 const MM_TOK: usize = 32;
 const MM_KC: usize = 64;
+/// threads per threadgroup of the portable qmm (no simdgroup_matrix): MMP_TG in kernels.metal
+const MM_PORTABLE_TG: usize = 128;
 pub const MAX_CTX: usize = 4096;
 
 fn cdiv(a: usize, b: usize) -> usize {
@@ -210,7 +212,8 @@ pub fn matmul(g: &Gpu, c: &mut Cmd, w: &Weight, x: &Buf, x_off: usize, y: &Buf, 
             let mut args = vec![Arg::Buf(buf, *wo), Arg::Buf(buf, *sc), Arg::Buf(buf, *cb), Arg::Buf(x, x_off * 4), Arg::Buf(y, y_off * 4), Arg::U32(*rows as u32), Arg::U32(*cols as u32)];
             if n_tok > 1 && cols % MM_KC == 0 {
                 args.push(Arg::U32(n_tok as u32));
-                c.dispatch(g.pipe(mm), &args, [cdiv(*rows, MM_ROWS), cdiv(n_tok, MM_TOK), 1], [TG, 1, 1]);
+                let mm_tg = if g.caps.simdgroup_matrix { TG } else { MM_PORTABLE_TG };
+                c.dispatch(g.pipe(mm), &args, [cdiv(*rows, MM_ROWS), cdiv(n_tok, MM_TOK), 1], [mm_tg, 1, 1]);
             } else {
                 for t in 0..n_tok {
                     args[3] = Arg::Buf(x, (x_off + t * cols) * 4);

@@ -561,6 +561,27 @@ fn cmd_bench(a: &Args) {
         krows.push(json!({"weight": name, "format": w.kind(), "mb": w.bytes() as f64 / 1e6, "us": s * 1e6, "gbs": gbs}));
     }
 
+    println!("\n== 2b. prefill mat x mat ({BATCH} tokens per weight read, 10 reps)");
+    println!("{:<34}{:>8}{:>10}{:>10}", "weight", "format", "ms", "GFLOP/s");
+    let mut mrows = Vec::new();
+    let l0 = &m.layers[0];
+    for (name, w) in [("q_proj (and k, v, o)", &l0.wq), ("gate_proj (and up)", &l0.gate), ("down_proj", &l0.down)] {
+        let (rows, cols) = w.shape();
+        let (x, y) = (g.alloc_dev(BATCH * cols * 4), g.alloc_dev(BATCH * rows * 4));
+        let mut c = g.cmd();
+        ops::matmul(g, &mut c, w, &x, 0, &y, 0, BATCH);
+        c.finish();
+        let reps = 10;
+        let mut c = g.cmd();
+        for _ in 0..reps {
+            ops::matmul(g, &mut c, w, &x, 0, &y, 0, BATCH);
+        }
+        let s = c.finish() / reps as f64;
+        let gflops = 2.0 * (rows * cols * BATCH) as f64 / s / 1e9;
+        println!("{name:<34}{:>8}{:>10.2}{:>10.0}", w.kind(), s * 1e3, gflops);
+        mrows.push(json!({"weight": name, "format": w.kind(), "ms": s * 1e3, "gflops": gflops}));
+    }
+
     let n: usize = a.num("tokens", "n", 32);
     println!("\n== 3. end-to-end decode ({n} tokens after an 8-token prompt)");
     let prompt: Vec<u32> = vec![m.tok.bos, 450, 4996, 17354, 1701, 432, 17204, 975];
@@ -582,7 +603,7 @@ fn cmd_bench(a: &Args) {
     println!("model file {:.2} GB | KV cache {:.2} GB (ctx {}) | GPU: {}", gb(m.mf.file_bytes() as f64), gb(m.kv_bytes() as f64), m.ctx, g.info());
     bench::record(
         "bench",
-        json!({"model": m.mf.path, "gpu": g.caps.name, "meta": m.mf.index.meta, "peak_gbs": best, "kernels": krows,
+        json!({"model": m.mf.path, "gpu": g.caps.name, "meta": m.mf.index.meta, "peak_gbs": best, "kernels": krows, "prefill_kernels": mrows,
                "decode_ms": w * 1e3, "decode_tok_s": 1.0 / w, "gpu_ms": gs * 1e3, "gb_per_token": gb(bpt),
                "effective_gbs": gb(bpt) / w, "file_gb": gb(m.mf.file_bytes() as f64)}),
     );
