@@ -55,21 +55,28 @@ inline uint get_code(thread const uint* w, uint j) {
 }
 
 // ------------------------------------------------------------------ compressed mat x vec
-// y[N] = W[N,K] . x[K], W in our format. Each simdgroup (32 threads) computes R rows
-// (R = 4/2/1 depending on words per group, to bound register use); 8 simdgroups per
-// threadgroup. Lane l handles groups l, l+32, ...; every x value it loads is reused for all
+// y[N] = W[N,K] . x[K], W in our format. Each simdgroup (SW threads, 32 on Apple GPUs) computes
+// R rows (R = 4/2/1 depending on words per group, to bound register use; capped at QMV_RMAX);
+// QMV_TG / SW simdgroups per threadgroup. Lane l handles groups l, l+SW, ...; every x value it loads is reused for all
 // R rows (x traffic / R). Packed words are loaded as uint4 when possible. The codebook lives
 // in threadgroup memory; the group scale is applied once per group to the partial dot product.
 // Host side must use the same R: see ops::qmv_rows_per_simdgroup.
-template<uint WPG> constexpr uint qmv_r() { return WPG <= 8u ? 4u : (WPG <= 16u ? 2u : 1u); }
-// Inner-loop unrolling. Apple: full. Elsewhere at most 16 iterations: the AMD compiler (macOS 15,
-// RX 5700 XT) miscompiles the fully unrolled G=128, R=4 case (row 1 of every 4 came out wrong;
-// see tests/gpu_ops.rs qmv_matches_cpu_all_formats). Override with QMV_UNROLL_N (CLLM_MSL_DEFINES).
-#if !defined(QMV_UNROLL_N) && defined(CLLM_APPLE) && !CLLM_APPLE
-#define QMV_UNROLL_N 16
+#ifndef QMV_RMAX
+#define QMV_RMAX 4u      // gpu.rs Tune::qmv_rmax
+#endif
+#ifndef QMV_TG
+#define QMV_TG 256u      // gpu.rs Tune::qmv_tg (threads per threadgroup of qmv)
+#endif
+template<uint WPG> constexpr uint qmv_r0() { return WPG <= 8u ? 4u : (WPG <= 16u ? 2u : 1u); }
+template<uint WPG> constexpr uint qmv_r() { return qmv_r0<WPG>() < QMV_RMAX ? qmv_r0<WPG>() : QMV_RMAX; }
+// Inner-loop unrolling (gpu.rs Tune::qmv_unroll): 0 = full (Apple), else unroll(N). Off Apple it
+// must stay <= 16: the AMD compiler (macOS 15, RX 5700 XT) miscompiles the fully unrolled G=128,
+// R=4 case (row 1 of every 4 came out wrong; caught by tests/gpu_ops.rs qmv_matches_cpu_all_formats).
+#ifndef QMV_UNROLL_N
+#define QMV_UNROLL_N 0
 #endif
 #define CLLM_STR(x) #x
-#ifdef QMV_UNROLL_N
+#if QMV_UNROLL_N
 #define QMV_PRAGMA_UNROLL _Pragma(CLLM_STR(unroll(QMV_UNROLL_N)))
 #else
 #define QMV_PRAGMA_UNROLL _Pragma("unroll")
@@ -120,10 +127,10 @@ kernel void qmv(QMV_ARGS) {
     constexpr uint WPG = G * B / 32u;
     const uint SW = SW_VAL;
     threadgroup float lut[NL];
-    for (uint i = tid; i < NL; i += TG) lut[i] = float(CB[i]);
+    for (uint i = tid; i < NL; i += QMV_TG) lut[i] = float(CB[i]);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     constexpr uint R = qmv_r<WPG>();
-    const uint row0 = (tg * (TG / SW) + sg) * R;
+    const uint row0 = (tg * (QMV_TG / SW) + sg) * R;
     if (row0 >= N) return;
     const uint ng = K / G;
     uint rr[R];

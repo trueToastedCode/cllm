@@ -39,6 +39,47 @@ pub struct Caps {
     pub max_tg_mem: usize,
 }
 
+/// Per-device kernel parameters. Passed to the kernels as preprocessor macros AND used by the
+/// host for dispatch geometry, so both sides always agree. Apple GPUs keep the values the
+/// kernels were developed with; override with CLLM_TUNE="qmv_rmax=2,qmv_tg=128,qmv_unroll=4".
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tune {
+    /// max rows per simdgroup in the decode mat x vec (actual: min(this, 4/2/1 by format))
+    pub qmv_rmax: usize,
+    /// threads per threadgroup of the decode mat x vec
+    pub qmv_tg: usize,
+    /// unroll factor of the decode mat x vec inner loop (0 = full). Must stay <= 16 on AMD
+    /// (the macOS 15 AMD compiler miscompiles the fully unrolled 4-row G=128 case).
+    pub qmv_unroll: usize,
+}
+
+impl Tune {
+    fn for_device(caps: &Caps) -> Tune {
+        // Apple: the values the kernels were tuned with on M1. Others: measured on an RX 5700 XT
+        // (q3 13B decode 16.6 -> 28.5 tok/s; see README "Hackintosh / AMD GPUs").
+        let mut t = if caps.apple {
+            Tune { qmv_rmax: 4, qmv_tg: 256, qmv_unroll: 0 }
+        } else {
+            Tune { qmv_rmax: 2, qmv_tg: 64, qmv_unroll: 8 }
+        };
+        if let Ok(s) = std::env::var("CLLM_TUNE") {
+            for kv in s.split(',').filter(|s| !s.is_empty()) {
+                let (k, v) = kv.split_once('=').unwrap_or_else(|| panic!("CLLM_TUNE: expected name=value, got '{kv}'"));
+                let v: usize = v.trim().parse().unwrap_or_else(|_| panic!("CLLM_TUNE: bad value in '{kv}'"));
+                match k.trim() {
+                    "qmv_rmax" => t.qmv_rmax = v,
+                    "qmv_tg" => t.qmv_tg = v,
+                    "qmv_unroll" => t.qmv_unroll = v,
+                    k => panic!("CLLM_TUNE: unknown parameter '{k}' (qmv_rmax, qmv_tg, qmv_unroll)"),
+                }
+            }
+        }
+        assert!([1, 2, 4].contains(&t.qmv_rmax), "qmv_rmax must be 1, 2 or 4");
+        assert!(t.qmv_tg.is_power_of_two() && (64..=1024).contains(&t.qmv_tg), "qmv_tg must be a power of two in 64..=1024");
+        t
+    }
+}
+
 /// A Metal buffer. `cpu` = CPU-visible (Shared storage); device-only buffers (Private storage,
 /// in VRAM on discrete GPUs) cannot be read or written by the CPU.
 pub struct Buf {
@@ -65,6 +106,7 @@ impl Buf {
 pub struct Gpu {
     pub device: Retained<ProtocolObject<dyn MTLDevice>>,
     pub caps: Caps,
+    pub tune: Tune,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     /// pipeline + its SIMD width (threads per simdgroup)
     pipes: HashMap<String, (Retained<Pipeline>, usize)>,
@@ -102,7 +144,11 @@ impl Gpu {
             // Apple GPUs are 32 wide: compile it in as a constant (same code as always).
             // Others (AMD: 32 or 64, Intel: 8-32) read the width at runtime.
             let simd_w = if apple && !portable { 32 } else { 0 };
+            let tune = Tune::for_device(&caps);
             let mut macros = vec![
+                ("QMV_RMAX".to_string(), format!("{}u", tune.qmv_rmax)),
+                ("QMV_TG".to_string(), format!("{}u", tune.qmv_tg)),
+                ("QMV_UNROLL_N".to_string(), tune.qmv_unroll.to_string()),
                 ("CLLM_SIMDGROUP_MATRIX".to_string(), if caps.simdgroup_matrix { "1" } else { "0" }.to_string()),
                 ("SIMD_W".to_string(), format!("{simd_w}u")),
                 ("CLLM_APPLE".to_string(), if apple { "1" } else { "0" }.to_string()),
@@ -136,7 +182,7 @@ impl Gpu {
                 }
                 pipes.insert(name.to_string(), (p, w));
             }
-            Self { device, caps, queue, pipes, simd_w }
+            Self { device, caps, tune, queue, pipes, simd_w }
         }
     }
 

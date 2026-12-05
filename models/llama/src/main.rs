@@ -11,7 +11,7 @@
 //!   eval     -m FILE --tokens 1,2,3 | --tokens-file F  --out LOGITS   logits for verification
 //!   tokenize -m FILE -p TEXT                 token ids as JSON
 
-use cllm::bench::{self, gb, median, M1_PEAK_GBS};
+use cllm::bench::{self, gb, median};
 use cllm::format::ModelFile;
 use cllm::gpu::{Buf, Cmd, Gpu};
 use cllm::ops::{self, Place, Weight, WeightLoader};
@@ -303,7 +303,7 @@ fn cmd_run(a: &Args) {
     let (w, g) = (median(&walls), median(&gpus));
     let bpt = m.bytes_per_token() as f64;
     eprintln!(
-        "\n-- prompt {} tok in {:.2}s ({:.1} tok/s) | generated {} tok: {:.1} ms/tok = {:.2} tok/s (GPU {:.1} ms) | weights read/tok {:.2} GB -> {:.1} GB/s ({:.0}% of M1 {M1_PEAK_GBS} GB/s)",
+        "\n-- prompt {} tok in {:.2}s ({:.1} tok/s) | generated {} tok: {:.1} ms/tok = {:.2} tok/s (GPU {:.1} ms) | weights read/tok {:.2} GB -> {:.1} GB/s{}",
         ids.len(),
         pf_wall,
         ids.len() as f64 / pf_wall,
@@ -313,11 +313,11 @@ fn cmd_run(a: &Args) {
         g * 1e3,
         gb(bpt),
         gb(bpt) / w,
-        100.0 * gb(bpt) / w / M1_PEAK_GBS
+        bench::pct_of_spec(&m.gpu.caps.name, gb(bpt) / w)
     );
     bench::record(
         "run",
-        json!({"model": m.mf.path, "prompt_tokens": ids.len(), "prefill_tok_s": ids.len() as f64 / pf_wall,
+        json!({"model": m.mf.path, "gpu": m.gpu.caps.name, "prompt_tokens": ids.len(), "prefill_tok_s": ids.len() as f64 / pf_wall,
                "gen_tokens": walls.len(), "decode_ms": w * 1e3, "decode_tok_s": 1.0 / w, "gpu_ms": g * 1e3,
                "gb_per_token": gb(bpt), "effective_gbs": gb(bpt) / w}),
     );
@@ -404,7 +404,7 @@ fn cmd_bench(a: &Args) {
     let m = Llama::load(&a.req("model", "m"), a.num("ctx", "c", 512));
     let g = &m.gpu;
     println!("\n== 1. memory bandwidth roofline (GPU reading a 1 GiB buffer)");
-    let big = g.alloc(1 << 30);
+    let big = g.alloc_dev(1 << 30);
     let sink = g.alloc(16);
     let mut best = 0f64;
     for _ in 0..5 {
@@ -413,7 +413,7 @@ fn cmd_bench(a: &Args) {
         best = best.max(gb(big.len as f64) / c.finish());
     }
     drop(big);
-    println!("measured peak read bandwidth: {best:.1} GB/s  (M1 spec {M1_PEAK_GBS} GB/s)");
+    println!("measured peak read bandwidth: {best:.1} GB/s{}", bench::pct_of_spec(&g.caps.name, best));
 
     println!("\n== 2. mat x vec kernels (one per distinct weight shape, 20 reps)");
     println!("{:<34}{:>8}{:>10}{:>10}{:>11}{:>9}", "weight", "format", "MB", "us", "GB/s", "% peak");
@@ -422,7 +422,7 @@ fn cmd_bench(a: &Args) {
     let mut krows = Vec::new();
     for (name, w) in cases {
         let (rows, cols) = w.shape();
-        let (x, y) = (g.alloc(cols * 4), g.alloc(rows * 4));
+        let (x, y) = (g.alloc_dev(cols * 4), g.alloc_dev(rows * 4));
         let reps = 20;
         let mut c = g.cmd();
         ops::matvec(g, &mut c, w, &x, &y, 0);
@@ -458,7 +458,7 @@ fn cmd_bench(a: &Args) {
     println!("model file {:.2} GB | KV cache {:.2} GB (ctx {}) | GPU: {}", gb(m.mf.file_bytes() as f64), gb(m.kv_bytes() as f64), m.ctx, g.info());
     bench::record(
         "bench",
-        json!({"model": m.mf.path, "meta": m.mf.index.meta, "peak_gbs": best, "kernels": krows,
+        json!({"model": m.mf.path, "gpu": g.caps.name, "meta": m.mf.index.meta, "peak_gbs": best, "kernels": krows,
                "decode_ms": w * 1e3, "decode_tok_s": 1.0 / w, "gpu_ms": gs * 1e3, "gb_per_token": gb(bpt),
                "effective_gbs": gb(bpt) / w, "file_gb": gb(m.mf.file_bytes() as f64)}),
     );

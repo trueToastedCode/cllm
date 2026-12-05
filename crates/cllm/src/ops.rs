@@ -184,16 +184,18 @@ impl Weight {
     }
 }
 
-/// Rows each simdgroup of the `qmv` kernel computes (must match `qmv_r` in kernels.metal).
-pub fn qmv_rows_per_simdgroup(bits: u32, group: u32) -> usize {
+/// Rows each simdgroup of the `qmv` kernel computes (must match `qmv_r` in kernels.metal);
+/// `rmax` = the device's [`crate::gpu::Tune::qmv_rmax`].
+pub fn qmv_rows_per_simdgroup(bits: u32, group: u32, rmax: usize) -> usize {
     let wpg = (group * bits / 32) as usize;
-    if wpg <= 8 {
+    let r = if wpg <= 8 {
         4
     } else if wpg <= 16 {
         2
     } else {
         1
-    }
+    };
+    r.min(rmax)
 }
 
 /// y[t, :] = W · x[t, :] for `n_tok` tokens (row-major activations).
@@ -203,7 +205,8 @@ pub fn qmv_rows_per_simdgroup(bits: u32, group: u32) -> usize {
 pub fn matmul(g: &Gpu, c: &mut Cmd, w: &Weight, x: &Buf, x_off: usize, y: &Buf, y_off: usize, n_tok: usize) {
     match w {
         Weight::Q { buf, rows, cols, bits, group, cb, sc, w: wo, mv, mm, outl, .. } => {
-            let rpt = simdgroups_per_tg(g, mv) * qmv_rows_per_simdgroup(*bits, *group);
+            let qtg = g.tune.qmv_tg;
+            let rpt = qtg / g.simd_width(mv) * qmv_rows_per_simdgroup(*bits, *group, g.tune.qmv_rmax);
             let mut args = vec![Arg::Buf(buf, *wo), Arg::Buf(buf, *sc), Arg::Buf(buf, *cb), Arg::Buf(x, x_off * 4), Arg::Buf(y, y_off * 4), Arg::U32(*rows as u32), Arg::U32(*cols as u32)];
             if n_tok > 1 && cols % MM_KC == 0 {
                 args.push(Arg::U32(n_tok as u32));
@@ -212,7 +215,7 @@ pub fn matmul(g: &Gpu, c: &mut Cmd, w: &Weight, x: &Buf, x_off: usize, y: &Buf, 
                 for t in 0..n_tok {
                     args[3] = Arg::Buf(x, (x_off + t * cols) * 4);
                     args[4] = Arg::Buf(y, (y_off + t * rows) * 4);
-                    c.dispatch(g.pipe(mv), &args, [cdiv(*rows, rpt), 1, 1], [TG, 1, 1]);
+                    c.dispatch(g.pipe(mv), &args, [cdiv(*rows, rpt), 1, 1], [qtg, 1, 1]);
                 }
             }
             let (n_runs, ro, co, vo) = *outl;

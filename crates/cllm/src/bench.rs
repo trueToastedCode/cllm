@@ -7,6 +7,20 @@ use std::io::Write;
 /// Apple M1 unified-memory bandwidth (spec). Measured peak is reported by `bench`.
 pub const M1_PEAK_GBS: f64 = 68.25;
 
+/// Spec memory bandwidth (GB/s) of GPUs we have measured on, by Metal device name.
+pub fn spec_peak_gbs(device: &str) -> Option<f64> {
+    match device {
+        "Apple M1" => Some(M1_PEAK_GBS),
+        "AMD Radeon RX 5700 XT" => Some(448.0),
+        _ => None,
+    }
+}
+
+/// " (N% of <device> spec X GB/s)" if the device's spec is known, else "".
+pub fn pct_of_spec(device: &str, gbs: f64) -> String {
+    spec_peak_gbs(device).map(|p| format!(" ({:.0}% of {device} spec {p} GB/s)", 100.0 * gbs / p)).unwrap_or_default()
+}
+
 pub fn git_rev() -> String {
     std::process::Command::new("git")
         .args(["describe", "--always", "--dirty"])
