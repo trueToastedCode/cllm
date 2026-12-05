@@ -306,19 +306,94 @@ pub fn rope_cache(g: &Gpu, c: &mut Cmd, q: &Buf, k: &Buf, v: &Buf, kc: &Buf, vc:
     );
 }
 
+/// Scratch for split attention (see [`attention`]): partial outputs and (max, sum) per chunk.
+pub struct AttnScratch {
+    po: Buf,
+    pml: Buf,
+    max_tok: usize,
+    n_heads: usize,
+    hd: usize,
+}
+
+/// threads per threadgroup / max chunk of the split attention kernels (ATT_TG / ATT_CHUNK_MAX)
+const ATT_TG: usize = 128;
+const ATT_CHUNK_MAX: usize = 128;
+/// most chunks one query token is cut into (bounds the scratch size)
+const ATT_MAX_SPLIT: usize = MAX_CTX.div_ceil(ATT_CHUNK_MAX);
+
+impl AttnScratch {
+    /// For up to `max_tok` tokens per call. Device memory; tiny if the GPU uses single-pass attention.
+    pub fn new(g: &Gpu, n_heads: usize, hd: usize, max_tok: usize) -> AttnScratch {
+        Self::sized(g, n_heads, hd, max_tok, g.tune.attn_chunk > 0)
+    }
+
+    /// Always big enough for the split kernels (tests run both kinds on any GPU).
+    pub fn full(g: &Gpu, n_heads: usize, hd: usize, max_tok: usize) -> AttnScratch {
+        Self::sized(g, n_heads, hd, max_tok, true)
+    }
+
+    fn sized(g: &Gpu, n_heads: usize, hd: usize, max_tok: usize, split: bool) -> AttnScratch {
+        let rows = if split { Self::max_rows(n_heads, max_tok) } else { 1 };
+        AttnScratch { po: g.alloc_dev(rows * hd * 4), pml: g.alloc_dev(rows * 2 * 4), max_tok, n_heads, hd }
+    }
+
+    fn max_rows(n_heads: usize, max_tok: usize) -> usize {
+        max_tok * n_heads * ATT_MAX_SPLIT
+    }
+
+    /// Upper bound of the scratch size (for memory plans).
+    pub fn max_bytes(n_heads: usize, hd: usize, max_tok: usize) -> usize {
+        Self::max_rows(n_heads, max_tok) * (hd + 2) * 4
+    }
+
+    pub fn bytes(&self) -> usize {
+        self.po.len + self.pml.len
+    }
+}
+
 /// Causal attention for tokens at positions pos0..pos0+n_tok over the KV cache (`n_kv` cache heads).
+/// Uses the split kernels when the device's `Tune::attn_chunk` > 0, else the single-pass kernel.
 #[allow(clippy::too_many_arguments)]
-pub fn attention(g: &Gpu, c: &mut Cmd, q: &Buf, kc: &Buf, vc: &Buf, out: &Buf, pos0: usize, n_tok: usize, n_heads: usize, n_kv: usize, hd: usize) {
+pub fn attention(g: &Gpu, c: &mut Cmd, q: &Buf, kc: &Buf, vc: &Buf, out: &Buf, pos0: usize, n_tok: usize, n_heads: usize, n_kv: usize, hd: usize, scratch: &AttnScratch) {
+    attention_chunked(g, c, q, kc, vc, out, pos0, n_tok, n_heads, n_kv, hd, scratch, g.tune.attn_chunk)
+}
+
+/// [`attention`] with an explicit chunk size (0 = single-pass kernel); for tests and tuning.
+#[allow(clippy::too_many_arguments)]
+pub fn attention_chunked(g: &Gpu, c: &mut Cmd, q: &Buf, kc: &Buf, vc: &Buf, out: &Buf, pos0: usize, n_tok: usize, n_heads: usize, n_kv: usize, hd: usize, scratch: &AttnScratch, chunk: usize) {
     assert!(pos0 + n_tok <= MAX_CTX, "context {} > MAX_CTX {MAX_CTX}", pos0 + n_tok);
     assert!(n_kv >= 1 && n_heads % n_kv == 0, "n_heads {n_heads} must be a multiple of n_kv {n_kv}");
+    if chunk == 0 {
+        c.dispatch(
+            g.pipe("attention"),
+            &[
+                Arg::Buf(q, 0), Arg::Buf(kc, 0), Arg::Buf(vc, 0), Arg::Buf(out, 0), Arg::U32(pos0 as u32), Arg::U32(n_heads as u32), Arg::U32(hd as u32),
+                Arg::U32(n_kv as u32),
+            ],
+            [n_heads, n_tok, 1],
+            [TG, 1, 1],
+        );
+        return;
+    }
+    assert!(n_tok <= scratch.max_tok && n_heads == scratch.n_heads && hd == scratch.hd, "attention scratch too small");
+    assert!(scratch.pml.len >= AttnScratch::max_rows(n_heads, scratch.max_tok) * 8, "attention scratch was made for single-pass attention");
+    let n_pos = pos0 + n_tok; // the last token attends to this many positions
+    let chunk = chunk.max(n_pos.div_ceil(ATT_MAX_SPLIT)).min(ATT_CHUNK_MAX);
+    let n_split = n_pos.div_ceil(chunk);
     c.dispatch(
-        g.pipe("attention"),
+        g.pipe("attn_split"),
         &[
-            Arg::Buf(q, 0), Arg::Buf(kc, 0), Arg::Buf(vc, 0), Arg::Buf(out, 0), Arg::U32(pos0 as u32), Arg::U32(n_heads as u32), Arg::U32(hd as u32),
-            Arg::U32(n_kv as u32),
+            Arg::Buf(q, 0), Arg::Buf(kc, 0), Arg::Buf(vc, 0), Arg::Buf(&scratch.po, 0), Arg::Buf(&scratch.pml, 0),
+            Arg::U32(pos0 as u32), Arg::U32(n_heads as u32), Arg::U32(hd as u32), Arg::U32(n_kv as u32), Arg::U32(chunk as u32), Arg::U32(n_split as u32),
         ],
+        [n_heads, n_tok, n_split],
+        [ATT_TG, 1, 1],
+    );
+    c.dispatch(
+        g.pipe("attn_combine"),
+        &[Arg::Buf(&scratch.po, 0), Arg::Buf(&scratch.pml, 0), Arg::Buf(out, 0), Arg::U32(n_heads as u32), Arg::U32(hd as u32), Arg::U32(n_split as u32)],
         [n_heads, n_tok, 1],
-        [TG, 1, 1],
+        [ATT_TG, 1, 1],
     );
 }
 

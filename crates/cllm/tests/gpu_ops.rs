@@ -227,6 +227,8 @@ fn rope_attention_case(gpu: &Gpu, r: &mut Rng, n_heads: usize, n_kv: usize, hd: 
     let kvd = n_kv * hd;
     let (kc, vc) = (gpu.alloc(ctx * kvd * 2), gpu.alloc(ctx * kvd * 2));
     let (qb, kb, vb, out) = (gpu.alloc(8 * dim * 4), gpu.alloc(8 * kvd * 4), gpu.alloc(8 * kvd * 4), gpu.alloc(8 * dim * 4));
+    // the split ("flash-decoding") kernels with small chunks: up to 5 chunks over the 37 positions
+    let (out_split, scratch) = (gpu.alloc(8 * dim * 4), ops::AttnScratch::full(gpu, n_heads, hd, 8));
     let (mut keys, mut vals) = (Vec::new(), Vec::new());
     let mut pos0 = 0;
     let mut n = 1;
@@ -238,7 +240,8 @@ fn rope_attention_case(gpu: &Gpu, r: &mut Rng, n_heads: usize, n_kv: usize, hd: 
         vb.slice_mut::<f32>()[..nt * kvd].copy_from_slice(&v);
         let mut c = gpu.cmd();
         ops::rope_cache(gpu, &mut c, &qb, &kb, &vb, &kc, &vc, pos0, nt, n_heads, n_kv, hd, theta);
-        ops::attention(gpu, &mut c, &qb, &kc, &vc, &out, pos0, nt, n_heads, n_kv, hd);
+        ops::attention_chunked(gpu, &mut c, &qb, &kc, &vc, &out, pos0, nt, n_heads, n_kv, hd, &scratch, 0);
+        ops::attention_chunked(gpu, &mut c, &qb, &kc, &vc, &out_split, pos0, nt, n_heads, n_kv, hd, &scratch, 8);
         c.finish();
         for t in 0..nt {
             let pos = pos0 + t;
@@ -255,11 +258,12 @@ fn rope_attention_case(gpu: &Gpu, r: &mut Rng, n_heads: usize, n_kv: usize, hd: 
             let want = cpu::attention_gqa(&q[t * dim..(t + 1) * dim], &keys[..pos0 + t + 1], &vals[..pos0 + t + 1], n_heads, n_kv, hd);
             let e = cpu::rel_err(&out.slice::<f32>()[t * dim..(t + 1) * dim], &want);
             assert!(e < 1e-4, "attention heads {n_heads}/{n_kv} pos {}: {e:e}", pos0 + t);
+            let e = cpu::rel_err(&out_split.slice::<f32>()[t * dim..(t + 1) * dim], &want);
+            assert!(e < 1e-4, "split attention heads {n_heads}/{n_kv} pos {}: {e:e}", pos0 + t);
         }
         pos0 += nt;
         n += 2;
     }
-
 }
 
 #[test]

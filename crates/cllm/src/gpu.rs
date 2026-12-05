@@ -41,7 +41,7 @@ pub struct Caps {
 
 /// Per-device kernel parameters. Passed to the kernels as preprocessor macros AND used by the
 /// host for dispatch geometry, so both sides always agree. Apple GPUs keep the values the
-/// kernels were developed with; override with CLLM_TUNE="qmv_rmax=2,qmv_tg=128,qmv_unroll=4".
+/// kernels were developed with; override with CLLM_TUNE="qmv_rmax=2,qmv_tg=128,qmv_unroll=4,attn_chunk=64".
 #[derive(Clone, Debug, PartialEq)]
 pub struct Tune {
     /// max rows per simdgroup in the decode mat x vec (actual: min(this, 4/2/1 by format))
@@ -51,6 +51,9 @@ pub struct Tune {
     /// unroll factor of the decode mat x vec inner loop (0 = full). Must stay <= 16 on AMD
     /// (the macOS 15 AMD compiler miscompiles the fully unrolled 4-row G=128 case).
     pub qmv_unroll: usize,
+    /// attention: positions per chunk of the split ("flash-decoding") kernels, 0 = single-pass
+    /// kernel (one threadgroup per head and token). Not a kernel macro: a dispatch argument.
+    pub attn_chunk: usize,
 }
 
 impl Tune {
@@ -58,9 +61,9 @@ impl Tune {
         // Apple: the values the kernels were tuned with on M1. Others: measured on an RX 5700 XT
         // (q3 13B decode 16.6 -> 28.5 tok/s; see README "Hackintosh / AMD GPUs").
         let mut t = if caps.apple {
-            Tune { qmv_rmax: 4, qmv_tg: 256, qmv_unroll: 0 }
+            Tune { qmv_rmax: 4, qmv_tg: 256, qmv_unroll: 0, attn_chunk: 0 }
         } else {
-            Tune { qmv_rmax: 2, qmv_tg: 64, qmv_unroll: 8 }
+            Tune { qmv_rmax: 2, qmv_tg: 64, qmv_unroll: 8, attn_chunk: 32 }
         };
         if let Ok(s) = std::env::var("CLLM_TUNE") {
             for kv in s.split(',').filter(|s| !s.is_empty()) {
@@ -70,12 +73,14 @@ impl Tune {
                     "qmv_rmax" => t.qmv_rmax = v,
                     "qmv_tg" => t.qmv_tg = v,
                     "qmv_unroll" => t.qmv_unroll = v,
-                    k => panic!("CLLM_TUNE: unknown parameter '{k}' (qmv_rmax, qmv_tg, qmv_unroll)"),
+                    "attn_chunk" => t.attn_chunk = v,
+                    k => panic!("CLLM_TUNE: unknown parameter '{k}' (qmv_rmax, qmv_tg, qmv_unroll, attn_chunk)"),
                 }
             }
         }
         assert!([1, 2, 4].contains(&t.qmv_rmax), "qmv_rmax must be 1, 2 or 4");
         assert!(t.qmv_tg.is_power_of_two() && (64..=1024).contains(&t.qmv_tg), "qmv_tg must be a power of two in 64..=1024");
+        assert!(t.attn_chunk <= 128, "attn_chunk must be 0 (single pass) or 1..=128");
         t
     }
 }

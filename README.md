@@ -111,6 +111,17 @@ ids (the embedding is padded to 152,064) are never sampled. Not implemented: rep
 (Qwen suggests 1.05), sliding-window attention (unused by Qwen2.5), contexts beyond `MAX_CTX` 4096,
 activation-aware compression for `--hf` conversions.
 
+**Long answers stay fast.** The first chat test ran at ~30 tok/s on long answers. Two causes,
+both fixed: (1) the sampler sorted all 151,665 probabilities on the CPU every token (3.8 ms); with
+top-k it now selects the k best in O(n) (1.0 ms). (2) Attention used one threadgroup per head and
+token, only 28 for a decode step (GQA, 28 heads) on a 40-CU GPU, each walking the whole history:
+37.5 ms/token at 1,559 tokens of context vs 21.7 at the start. The split ("flash-decoding")
+kernels cut the history into chunks of `Tune::attn_chunk` positions (one threadgroup per head,
+token and chunk; a simdgroup scores one position with its lanes splitting the head dimension) and
+merge the chunks with the usual max/sum rescaling: 23.5 ms/token at 1,559 tokens. Engine error vs
+transformers unchanged (6.5e-4, top-1 100%). On Apple GPUs `attn_chunk` defaults to 0 (the
+single-pass kernel, unchanged); try `CLLM_TUNE=attn_chunk=32` there.
+
 **What changed in the framework:** `rope_cache` / `attention` take the number of key/value heads
 (grouped-query attention; LLaMA passes n_kv = n_heads, the same arithmetic as before), an
 `add_bias` op, the byte-level BPE tokenizer (`cllm::bpe`, NFC + the pre-tokenizer regex via
@@ -123,8 +134,9 @@ activation-aware compression for `--hf` conversions.
 | tokenizer vs Hugging Face `tokenizers` | 13/13 test strings identical (ChatML, NFC, CJK, emoji, code, whitespace runs) |
 | engine vs transformers' Qwen2 modules, same decompressed weights | rel. error 6.4e-4, top-1 100%, KL 0.00000, perplexity identical (9.707) |
 | total vs transformers on the original bf16 weights | top-1 93%, KL 0.043, perplexity 9.479 -> 9.707 (+2.4%): all of it is 4-bit compression |
-| decode | **46.1 tok/s** (21.7 ms/token, 180 GB/s effective = 40% of measured peak) |
-| prompt prefill | 152 tok/s (609-token prompt) |
+| decode | **46.1 tok/s** (21.7 ms/token, 180 GB/s effective = 40% of measured peak); 42.5 tok/s at 1,559 tokens of context |
+| chat (temp 0.7, long math answers) | 42.7 tok/s for a 672-token answer, 40.4 tok/s for 966 tokens at 1,738 tokens of context |
+| prompt prefill | 163 tok/s (1,559-token prompt) |
 | VRAM | 3.9 GB weights + 0.23 GB KV cache at ctx 4096 (GQA: 4 KV heads, 57 KB per token) |
 | conversion | 12 min on a 4-core i5-7500 (no Python) |
 | the 7 math prompts in `tools/math_prompts.txt` | 7/7 correct proofs / code / explanations (LLaVA-1.5-13B q3a: about 1.5/7) |
@@ -148,6 +160,7 @@ Mac with enough RAM and copy the `.cq` file over).
 | decode `qmv` (`gpu::Tune`) | 4 rows/simdgroup, 256 threads, full unroll | 2 rows/simdgroup, 64 threads, unroll 8 (swept on the 5700 XT) |
 | weights | zero-copy views of the mmap'd file | copied into VRAM (private buffers) at load, via blits |
 | KV cache, activations | shared memory | VRAM |
+| attention | single pass, one threadgroup per head and token | split into 32-position chunks + merge (`Tune::attn_chunk`; LLaMA decode 28.0 -> 28.7 tok/s, Qwen 1.6x faster at long context) |
 | embedding table | zero-copy | stays in system RAM (one row per token is read) |
 | memory budget | warning if exceeded (paging) | must fit: error with the largest `--ctx` that fits, or `--host-layers N\|auto` |
 
@@ -183,7 +196,7 @@ fewer, larger loads.
 
 | variable | effect |
 |---|---|
-| `CLLM_TUNE=qmv_rmax=2,qmv_tg=64,qmv_unroll=8` | override `gpu::Tune` (kernels and host stay consistent) |
+| `CLLM_TUNE=qmv_rmax=2,qmv_tg=64,qmv_unroll=8,attn_chunk=32` | override `gpu::Tune` (kernels and host stay consistent; `attn_chunk=0` = single-pass attention) |
 | `CLLM_PORTABLE=1` | force the portable kernels + runtime SIMD width (also on Apple GPUs, to test them there) |
 | `CLLM_VRAM_RESERVE_MB=512` | VRAM kept free by the memory planner (discrete GPUs) |
 | `CLLM_MSL_DEFINES=NAME=VALUE,...` | extra preprocessor macros for `kernels.metal` |

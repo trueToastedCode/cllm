@@ -104,6 +104,7 @@ struct Qwen2 {
     a: Acts,
     kc: Vec<Buf>,
     vc: Vec<Buf>,
+    att_scratch: ops::AttnScratch,
     tokens: Buf,
     logits: Buf,
     ctx: usize,
@@ -131,9 +132,9 @@ impl HostLayers {
     }
 }
 
-/// Activation bytes (all batch buffers in `Acts`).
+/// Activation bytes (all batch buffers in `Acts`, plus split-attention scratch as an upper bound).
 fn act_bytes(cfg: &Cfg) -> u64 {
-    (BATCH * (5 * cfg.dim + 2 * cfg.kvd + 2 * cfg.ffn) * 4) as u64
+    (BATCH * (5 * cfg.dim + 2 * cfg.kvd + 2 * cfg.ffn) * 4 + ops::AttnScratch::max_bytes(cfg.n_heads, cfg.hd, BATCH)) as u64
 }
 
 fn kv_bytes(cfg: &Cfg, ctx: usize) -> u64 {
@@ -259,9 +260,10 @@ impl Qwen2 {
         let kc = (0..cfg.n_layers).map(|_| gpu.alloc_dev(ctx * cfg.kvd * 2)).collect();
         let vc = (0..cfg.n_layers).map(|_| gpu.alloc_dev(ctx * cfg.kvd * 2)).collect();
         let (tokens, logits) = (gpu.alloc(ctx * 4), gpu.alloc(cfg.vocab * 4));
+        let att_scratch = ops::AttnScratch::new(&gpu, cfg.n_heads, cfg.hd, BATCH);
         eprintln!("loaded {path} in {:.2}s  ({} layers, dim {}, {}/{} heads, {})", t.elapsed().as_secs_f64(), cfg.n_layers, cfg.dim, cfg.n_heads, cfg.n_kv, gpu.info());
         eprintln!("memory: {}", plan.report());
-        Qwen2 { gpu, cfg, tok, embed, layers, norm, head, a, kc, vc, tokens, logits, ctx, plan, mf }
+        Qwen2 { gpu, cfg, tok, embed, layers, norm, head, a, kc, vc, att_scratch, tokens, logits, ctx, plan, mf }
     }
 
     /// Bytes of weights the GPU reads per generated token (the number that bounds speed).
@@ -299,7 +301,7 @@ impl Qwen2 {
             ops::add_bias(g, c, &a.k, &ly.bk, cf.kvd, n);
             ops::add_bias(g, c, &a.v, &ly.bv, cf.kvd, n);
             ops::rope_cache(g, c, &a.q, &a.k, &a.v, &self.kc[l], &self.vc[l], pos0, n, cf.n_heads, cf.n_kv, cf.hd, cf.theta);
-            ops::attention(g, c, &a.q, &self.kc[l], &self.vc[l], &a.att, pos0, n, cf.n_heads, cf.n_kv, cf.hd);
+            ops::attention(g, c, &a.q, &self.kc[l], &self.vc[l], &a.att, pos0, n, cf.n_heads, cf.n_kv, cf.hd, &self.att_scratch);
             ops::matmul(g, c, &ly.wo, &a.att, 0, &a.ao, 0, n);
             ops::add(g, c, &a.x, &a.ao, n * d);
             // feed-forward block (SwiGLU)

@@ -43,6 +43,12 @@ impl Sampler {
         let m = logits.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
         let mut p: Vec<(f32, u32)> = logits.iter().enumerate().map(|(i, &l)| (((l - m) / self.temp).exp(), i as u32)).collect();
         let z: f32 = p.iter().map(|x| x.0).sum();
+        if self.top_k > 0 && self.top_k < p.len() {
+            // only the k most likely tokens can be picked: select them (O(n)) instead of sorting
+            // the whole vocabulary (150k entries for Qwen); same result as sorting, then cutting
+            p.select_nth_unstable_by(self.top_k - 1, |a, b| b.0.partial_cmp(&a.0).unwrap());
+            p.truncate(self.top_k);
+        }
         p.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
         let mut cum = 0.0;
         let mut cut = p.len();

@@ -522,6 +522,113 @@ kernel void attention(device const float* q       [[buffer(0)]],
     }
 }
 
+// Split ("flash-decoding") attention, part 1. The positions a query token attends to are cut into
+// chunks of `chunk` (<= ATT_CHUNK_MAX); one threadgroup of ATT_TG threads per (q head, token, chunk)
+// computes, for its chunk only, the max score m, the sum l of exp(score - m) and the unnormalised
+// output o = sum exp(score - m) * v. Far more threadgroups than the single-pass kernel (one per
+// head and token), which matters for decode with few heads (GQA) and long contexts.
+// Partials: po[((t * n_heads + h) * n_split + s) * hd + d], pml[2 * (same index)] = (m, l);
+// chunks past a token's last position write m = -inf and are skipped by attn_combine.
+#define ATT_TG 128u
+#define ATT_CHUNK_MAX 128u
+kernel void attn_split(device const float* q       [[buffer(0)]],
+                       device const half*  kc      [[buffer(1)]],
+                       device const half*  vc      [[buffer(2)]],
+                       device float*       po      [[buffer(3)]],
+                       device float*       pml     [[buffer(4)]],
+                       constant uint&      pos0    [[buffer(5)]],
+                       constant uint&      n_heads [[buffer(6)]],
+                       constant uint&      hd      [[buffer(7)]],
+                       constant uint&      n_kv    [[buffer(8)]],
+                       constant uint&      chunk   [[buffer(9)]],
+                       constant uint&      n_split [[buffer(10)]],
+                       uint3 tgp [[threadgroup_position_in_grid]],
+                       uint tid  [[thread_index_in_threadgroup]],
+                       uint sg   [[simdgroup_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]]
+                       SW_ARG) {
+    const uint NSG = ATT_TG / SW_VAL;
+    threadgroup float sc[ATT_CHUNK_MAX];
+    threadgroup float red[RED_N];
+    const uint h = tgp.x, t = tgp.y, s = tgp.z;
+    const uint dim = n_heads * hd, kvd = n_kv * hd;
+    const uint kvo = (h / (n_heads / n_kv)) * hd;
+    const uint n_pos = pos0 + t + 1u;
+    const ulong pi = ((ulong)t * n_heads + h) * n_split + s;
+    const uint p0 = s * chunk;
+    if (p0 >= n_pos) {   // nothing to attend to in this chunk (uniform for the threadgroup)
+        if (tid == 0) { pml[2 * pi] = -INFINITY; pml[2 * pi + 1] = 0.0f; }
+        return;
+    }
+    const uint np = min(chunk, n_pos - p0);
+    const float scale = precise::rsqrt(float(hd));
+    device const float4* q4 = (device const float4*)(q + (ulong)t * dim + h * hd);
+    // scores: one simdgroup per position, its lanes split the head dimension (coalesced key reads)
+    for (uint j = sg; j < np; j += NSG) {
+        device const half4* k4 = (device const half4*)(kc + (ulong)(p0 + j) * kvd + kvo);
+        float d = 0.0f;
+        for (uint i = lane; i < hd / 4u; i += SW_VAL) d += dot(q4[i], float4(k4[i]));
+        d = simd_sum(d);
+        if (lane == 0) sc[j] = d * scale;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mx = -INFINITY;
+    for (uint j = tid; j < np; j += ATT_TG) mx = max(mx, sc[j]);
+    mx = simd_max(mx);
+    if (lane == 0) red[sg] = mx;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    mx = red[0];
+    for (uint i = 1; i < NSG; i++) mx = max(mx, red[i]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sum = 0.0f;
+    for (uint j = tid; j < np; j += ATT_TG) {
+        const float e = precise::exp(sc[j] - mx);
+        sc[j] = e;
+        sum += e;
+    }
+    sum = simd_sum(sum);
+    if (lane == 0) red[sg] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0.0f;
+    for (uint i = 0; i < NSG; i++) tot += red[i];
+    for (uint d = tid; d < hd; d += ATT_TG) {
+        float o = 0.0f;
+        for (uint j = 0; j < np; j++) o += sc[j] * float(vc[(ulong)(p0 + j) * kvd + kvo + d]);
+        po[pi * hd + d] = o;
+    }
+    if (tid == 0) { pml[2 * pi] = mx; pml[2 * pi + 1] = tot; }
+}
+
+// Split attention, part 2: merge the chunks of one (q head, token):
+// M = max m_s, L = sum l_s e^(m_s - M), out = sum o_s e^(m_s - M) / L. One thread per output dim.
+kernel void attn_combine(device const float* po      [[buffer(0)]],
+                         device const float* pml     [[buffer(1)]],
+                         device float*       out     [[buffer(2)]],
+                         constant uint&      n_heads [[buffer(3)]],
+                         constant uint&      hd      [[buffer(4)]],
+                         constant uint&      n_split [[buffer(5)]],
+                         uint2 tgp [[threadgroup_position_in_grid]],
+                         uint tid  [[thread_index_in_threadgroup]]) {
+    const uint h = tgp.x, t = tgp.y;
+    const ulong pi0 = ((ulong)t * n_heads + h) * n_split;
+    float M = -INFINITY;
+    for (uint s = 0; s < n_split; s++) M = max(M, pml[2 * (pi0 + s)]);
+    float L = 0.0f;
+    for (uint s = 0; s < n_split; s++) {
+        const float m = pml[2 * (pi0 + s)];
+        if (m != -INFINITY) L += pml[2 * (pi0 + s) + 1] * precise::exp(m - M);
+    }
+    const float inv = 1.0f / L;
+    for (uint d = tid; d < hd; d += ATT_TG) {
+        float o = 0.0f;
+        for (uint s = 0; s < n_split; s++) {
+            const float m = pml[2 * (pi0 + s)];
+            if (m != -INFINITY) o += po[(pi0 + s) * hd + d] * precise::exp(m - M);
+        }
+        out[(ulong)t * n_heads * hd + h * hd + d] = o * inv;
+    }
+}
+
 // g = silu(g) * u   (LLaMA SwiGLU)
 kernel void silu_mul(device float* g [[buffer(0)]], device const float* u [[buffer(1)]],
                      constant uint& n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
