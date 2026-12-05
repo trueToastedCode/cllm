@@ -8,16 +8,23 @@ using namespace metal;
 #define TG 256u          // threads per threadgroup for most kernels
 #define MAX_CTX 4096u    // attention scratch (threadgroup memory: 16 KiB)
 
-// Code j of a packed group (B-bit codes). Fixed width, branch resolved at compile time after
-// loop unrolling: a code either sits inside one word or straddles two (funnel shift).
-template<uint B>
+// Code j of a packed group of G B-bit codes, bit-planar layout (see quant.rs): B is split into
+// planes of 8/4/2/1 bits stored one after another; within a plane of width k each word holds
+// 32/k codes, so nothing straddles a word. All of this is compile-time constant once unrolled.
+template<uint K>
+inline uint plane_code(thread const uint* p, uint j) {
+    constexpr uint PER = 32u / K;
+    return (p[j / PER] >> ((j % PER) * K)) & ((1u << K) - 1u);
+}
+
+template<uint B, uint G>
 inline uint get_code(thread const uint* w, uint j) {
-    const uint off = j * B;
-    const uint wi = off >> 5;
-    const uint sh = off & 31u;
-    uint v = w[wi] >> sh;
-    if (sh + B > 32u) v |= w[wi + 1] << (32u - sh);
-    return v & ((1u << B) - 1u);
+    uint code = 0u, shift = 0u, base = 0u;
+    if (B & 8u) { code |= plane_code<8>(w + base, j) << shift; shift += 8u; base += G * 8u / 32u; }
+    if (B & 4u) { code |= plane_code<4>(w + base, j) << shift; shift += 4u; base += G * 4u / 32u; }
+    if (B & 2u) { code |= plane_code<2>(w + base, j) << shift; shift += 2u; base += G * 2u / 32u; }
+    if (B & 1u) { code |= plane_code<1>(w + base, j) << shift; }
+    return code;
 }
 
 // ------------------------------------------------------------------ compressed mat x vec
@@ -28,6 +35,27 @@ inline uint get_code(thread const uint* w, uint j) {
 // in threadgroup memory; the group scale is applied once per group to the partial dot product.
 // Host side must use the same R: see ops::qmv_rows_per_simdgroup.
 template<uint WPG> constexpr uint qmv_r() { return WPG <= 8u ? 4u : (WPG <= 16u ? 2u : 1u); }
+
+// Load one group's packed words with the widest aligned vector loads (16 B, else 8 B).
+// A group starts at a multiple of WPG*4 bytes, so uint4 needs WPG%4==0 and uint2 WPG%2==0.
+template<uint WPG>
+inline void load_words(device const uint* wr, thread uint* w) {
+    if (WPG % 4u == 0u) {
+        device const uint4* v = (device const uint4*)wr;
+        for (uint i = 0; i < WPG / 4u; i++) {
+            const uint4 t = v[i];
+            w[4 * i] = t.x; w[4 * i + 1] = t.y; w[4 * i + 2] = t.z; w[4 * i + 3] = t.w;
+        }
+    } else if (WPG % 2u == 0u) {
+        device const uint2* v = (device const uint2*)wr;
+        for (uint i = 0; i < WPG / 2u; i++) {
+            const uint2 t = v[i];
+            w[2 * i] = t.x; w[2 * i + 1] = t.y;
+        }
+    } else {
+        for (uint i = 0; i < WPG; i++) w[i] = wr[i];
+    }
+}
 #define QMV_ARGS \
     device const uint*  W  [[buffer(0)]], \
     device const half*  S  [[buffer(1)]], \
@@ -60,15 +88,7 @@ kernel void qmv(QMV_ARGS) {
         uint w[R][WPG];
         for (uint r = 0; r < R; r++) {
             device const uint* wr = W + ((ulong)rr[r] * ng + g) * WPG;
-            if (WPG % 4u == 0u) {
-                device const uint4* w4 = (device const uint4*)wr;
-                for (uint i = 0; i < WPG / 4u; i++) {
-                    const uint4 t = w4[i];
-                    w[r][4 * i] = t.x; w[r][4 * i + 1] = t.y; w[r][4 * i + 2] = t.z; w[r][4 * i + 3] = t.w;
-                }
-            } else {
-                for (uint i = 0; i < WPG; i++) w[r][i] = wr[i];
-            }
+            load_words<WPG>(wr, w[r]);
         }
         device const float4* xv = (device const float4*)(x + g * G);
         float part[R];
@@ -77,10 +97,10 @@ kernel void qmv(QMV_ARGS) {
         for (uint j = 0; j < G; j += 4u) {
             const float4 xx = xv[j >> 2];
             for (uint r = 0; r < R; r++) {
-                part[r] += lut[get_code<B>(w[r], j)]      * xx.x
-                         + lut[get_code<B>(w[r], j + 1u)] * xx.y
-                         + lut[get_code<B>(w[r], j + 2u)] * xx.z
-                         + lut[get_code<B>(w[r], j + 3u)] * xx.w;
+                part[r] += lut[get_code<B, G>(w[r], j)]      * xx.x
+                         + lut[get_code<B, G>(w[r], j + 1u)] * xx.y
+                         + lut[get_code<B, G>(w[r], j + 2u)] * xx.z
+                         + lut[get_code<B, G>(w[r], j + 3u)] * xx.w;
             }
         }
         for (uint r = 0; r < R; r++) acc[r] += part[r] * float(S[(ulong)rr[r] * ng + g]);
@@ -114,7 +134,7 @@ kernel void embed_q(EMB_ARGS) {
     for (uint i = 0; i < WPG; i++) w[i] = wr[i];
     const float s = float(S[row * ng + gid.x]);
     device float* o = out + (ulong)gid.y * K + gid.x * G;
-    for (uint j = 0; j < G; j++) o[j] = s * float(CB[get_code<B>(w, j)]);
+    for (uint j = 0; j < G; j++) o[j] = s * float(CB[get_code<B, G>(w, j)]);
 }
 
 // ------------------------------------------------------------------ compressed mat x mat (prefill)
@@ -157,16 +177,15 @@ kernel void qmm(QMM_ARGS) {
     for (uint g = lane; g < ng; g += 32u) {
         uint w[R][WPG];
         for (uint r = 0; r < R; r++) {
-            device const uint* wr = W + ((ulong)rr[r] * ng + g) * WPG;
-            for (uint i = 0; i < WPG; i++) w[r][i] = wr[i];
+            load_words<WPG>(W + ((ulong)rr[r] * ng + g) * WPG, w[r]);
         }
         float part[R][QMM_TB];
         for (uint r = 0; r < R; r++) for (uint t = 0; t < QMM_TB; t++) part[r][t] = 0.0f;
         for (uint j = 0; j < G; j += 4u) {
             float4 v[R];
             for (uint r = 0; r < R; r++)
-                v[r] = float4(lut[get_code<B>(w[r], j)], lut[get_code<B>(w[r], j + 1u)],
-                              lut[get_code<B>(w[r], j + 2u)], lut[get_code<B>(w[r], j + 3u)]);
+                v[r] = float4(lut[get_code<B, G>(w[r], j)], lut[get_code<B, G>(w[r], j + 1u)],
+                              lut[get_code<B, G>(w[r], j + 2u)], lut[get_code<B, G>(w[r], j + 3u)]);
             for (uint t = 0; t < QMM_TB; t++) {
                 const float4 xx = *(device const float4*)(xt[t] + g * G + j);
                 for (uint r = 0; r < R; r++) part[r][t] += dot(v[r], xx);

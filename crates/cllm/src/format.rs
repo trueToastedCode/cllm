@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 
-pub const MAGIC: &[u8; 8] = b"CLLMQ001";
+pub const MAGIC: &[u8; 8] = b"CLLMQ002"; // 002: bit-planar code packing
 pub const ALIGN: u64 = 16384;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -192,6 +192,9 @@ impl ModelFile {
     pub fn open(path: &str) -> Result<Self, String> {
         let f = File::open(path).map_err(|e| format!("{path}: {e}"))?;
         let mmap = unsafe { Mmap::map(&f) }.map_err(|e| format!("mmap {path}: {e}"))?;
+        if mmap.len() >= 8 && &mmap[0..7] == b"CLLMQ00" && &mmap[0..8] != MAGIC {
+            return Err(format!("{path}: older .cq format version {} — re-convert it with tools/convert.sh", mmap[7] as char));
+        }
         if mmap.len() < 32 || &mmap[0..8] != MAGIC {
             return Err(format!("{path}: not a .cq file"));
         }

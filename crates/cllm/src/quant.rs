@@ -141,28 +141,46 @@ pub fn to_f32(v: &[f16]) -> Vec<f32> {
 }
 
 // ------------------------------------------------------------------------------- bit packing
+//
+// Bit-planar layout: a `bits`-wide code is split into planes of 8/4/2/1 bits (the binary digits
+// of `bits`, low code bits in the first plane): 3 = 2+1, 5 = 4+1, 6 = 4+2, 7 = 4+2+1.
+// Within a plane of width k, a u32 word holds exactly 32/k codes, so no code ever straddles two
+// words and the GPU decodes every width with constant shifts (like nibbles). A group's planes
+// are stored one after another: still exactly group*bits/32 words per group.
 
-/// Pack `codes` (each < 2^bits) LSB-first into `out` (len = codes.len()*bits/32).
+/// Plane widths for a bit width, in storage order.
+pub fn planes(bits: u32) -> impl Iterator<Item = u32> {
+    [8u32, 4, 2, 1].into_iter().filter(move |k| bits & k != 0)
+}
+
+/// Pack a group of `codes` (each < 2^bits) into `out` (len = codes.len()*bits/32).
 pub fn pack(codes: &[u8], bits: u32, out: &mut [u32]) {
     out.fill(0);
-    for (j, &c) in codes.iter().enumerate() {
-        let off = j * bits as usize;
-        let (w, sh) = (off / 32, (off % 32) as u32);
-        out[w] |= (c as u32) << sh;
-        if sh + bits > 32 {
-            out[w + 1] |= (c as u32) >> (32 - sh);
+    let g = codes.len();
+    let (mut base, mut shift) = (0usize, 0u32);
+    for k in planes(bits) {
+        let per = (32 / k) as usize;
+        for (j, &c) in codes.iter().enumerate() {
+            let v = ((c as u32) >> shift) & ((1 << k) - 1);
+            out[base + j / per] |= v << ((j % per) as u32 * k);
         }
+        base += g * k as usize / 32;
+        shift += k;
     }
 }
 
-/// Code `j` of a packed group (same funnel-shift the GPU kernels use).
+/// Code `j` of a packed group (the same plane arithmetic the GPU kernels use).
 #[inline]
 pub fn unpack(words: &[u32], bits: u32, j: usize) -> u32 {
-    let off = j * bits as usize;
-    let (w, sh) = (off / 32, off % 32);
-    let lo = words[w] as u64;
-    let hi = if w + 1 < words.len() { words[w + 1] as u64 } else { 0 };
-    (((hi << 32) | lo) >> sh) as u32 & ((1u32 << bits) - 1)
+    let g = words.len() * 32 / bits as usize;
+    let (mut base, mut shift, mut code) = (0usize, 0u32, 0u32);
+    for k in planes(bits) {
+        let per = (32 / k) as usize;
+        code |= ((words[base + j / per] >> ((j % per) as u32 * k)) & ((1 << k) - 1)) << shift;
+        base += g * k as usize / 32;
+        shift += k;
+    }
+    code
 }
 
 /// Decode one row from raw slices (works on mmap'd file data too).

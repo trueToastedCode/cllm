@@ -13,8 +13,8 @@ class CQ:
     def __init__(self, path):
         self.path = path
         self.mm = np.memmap(path, dtype=np.uint8, mode="r")
-        if bytes(self.mm[:8]) != b"CLLMQ001":
-            raise SystemExit(f"{path}: not a .cq file")
+        if bytes(self.mm[:8]) != b"CLLMQ002":
+            raise SystemExit(f"{path}: not a .cq v002 file (re-convert older files)")
         off = int(np.frombuffer(self.mm[8:16].tobytes(), np.uint64)[0])
         n = int(np.frombuffer(self.mm[16:24].tobytes(), np.uint64)[0])
         self.index = json.loads(self.mm[off:off + n].tobytes())
@@ -39,12 +39,18 @@ class CQ:
         scales = np.frombuffer(b[q["scales_off"]: q["scales_off"] + rows * ng * 2], np.float16).astype(np.float32).reshape(rows, ng)
         words = np.frombuffer(b[q["words_off"]: q["words_off"] + rows * ng * wpg * 4], np.uint32).reshape(rows, ng, wpg)
         out = np.empty((rows, cols), np.float32)
-        shifts = np.arange(32, dtype=np.uint32)
-        weights = (1 << np.arange(bits)).astype(np.uint32)
+        planes = [k for k in (8, 4, 2, 1) if bits & k]  # bit-planar layout, low code bits first
         for r0 in range(0, rows, 512):  # chunked to bound memory
             w = words[r0:r0 + 512]
-            bitarr = ((w[..., None] >> shifts) & 1).astype(np.uint8)            # [r, ng, wpg, 32]
-            codes = bitarr.reshape(len(w), ng, group, bits).astype(np.uint32) @ weights  # LSB-first stream
+            codes = np.zeros((len(w), ng, group), np.uint32)
+            base, shift = 0, 0
+            for k in planes:
+                per, nw = 32 // k, group * k // 32
+                pw = w[:, :, base:base + nw]                                         # [r, ng, nw]
+                sh = (np.arange(per, dtype=np.uint32) * k)
+                vals = (pw[..., None] >> sh) & np.uint32((1 << k) - 1)               # [r, ng, nw, per]
+                codes |= vals.reshape(len(w), ng, group) << np.uint32(shift)
+                base, shift = base + nw, shift + k
             out[r0:r0 + 512] = (scales[r0:r0 + 512, :, None] * levels[codes]).reshape(len(w), cols)
         n_out, n_runs = q.get("n_outliers", 0), q.get("n_runs", 0)
         if n_out:  # sparse exact corrections ("super weights")
