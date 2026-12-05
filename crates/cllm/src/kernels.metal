@@ -420,7 +420,9 @@ kernel void rmsnorm(device const float* x   [[buffer(0)]],
 
 // RoPE (HF "rotate_half" layout: pairs (i, i + hd/2)) on q and k, then store k and v
 // into the half KV cache. Token t of the batch sits at position pos0 + t.
-// One thread per (token, head, i < hd/2).
+// Grouped-query attention: q has n_heads heads, k / v / the cache have n_kv heads
+// (n_kv == n_heads for plain multi-head attention, e.g. LLaMA 1/2).
+// One thread per (token, q head, i < hd/2); threads of heads h < n_kv also handle k and v.
 kernel void rope_cache(device float*       q       [[buffer(0)]],
                        device const float* k       [[buffer(1)]],
                        device const float* v       [[buffer(2)]],
@@ -431,15 +433,17 @@ kernel void rope_cache(device float*       q       [[buffer(0)]],
                        constant uint&      hd      [[buffer(7)]],
                        constant float&     theta   [[buffer(8)]],
                        constant uint&      n_tok   [[buffer(9)]],
+                       constant uint&      n_kv    [[buffer(10)]],
                        uint gid [[thread_position_in_grid]]) {
     const uint hh = hd / 2u;
     const uint per_tok = n_heads * hh;
     if (gid >= n_tok * per_tok) return;
     const uint t = gid / per_tok;
     const uint pos = pos0 + t;
+    const uint kvd = n_kv * hd;
     q += (ulong)t * n_heads * hd;
-    k += (ulong)t * n_heads * hd;
-    v += (ulong)t * n_heads * hd;
+    k += (ulong)t * kvd;
+    v += (ulong)t * kvd;
     const uint h = (gid % per_tok) / hh, i = gid % hh;
     const float inv = 1.0f / precise::pow(theta, float(2u * i) / float(hd));
     const float ang = float(pos) * inv;
@@ -448,8 +452,9 @@ kernel void rope_cache(device float*       q       [[buffer(0)]],
     const float q0 = q[a], q1 = q[b];
     q[a] = q0 * c - q1 * s;
     q[b] = q1 * c + q0 * s;
+    if (h >= n_kv) return;
     const float k0 = k[a], k1 = k[b];
-    const ulong base = (ulong)pos * n_heads * hd;
+    const ulong base = (ulong)pos * kvd;
     kc[base + a] = half(k0 * c - k1 * s);
     kc[base + b] = half(k1 * c + k0 * s);
     vc[base + a] = half(v[a]);
@@ -457,7 +462,7 @@ kernel void rope_cache(device float*       q       [[buffer(0)]],
 }
 
 // Causal attention. Token t of the batch (position pos0 + t) attends to positions 0..pos0+t.
-// One threadgroup per (head, token).
+// One threadgroup per (q head, token). q head h reads cache head h / (n_heads / n_kv) (GQA).
 kernel void attention(device const float* q       [[buffer(0)]],
                       device const half*  kc      [[buffer(1)]],
                       device const half*  vc      [[buffer(2)]],
@@ -465,6 +470,7 @@ kernel void attention(device const float* q       [[buffer(0)]],
                       constant uint&      pos0    [[buffer(4)]],
                       constant uint&      n_heads [[buffer(5)]],
                       constant uint&      hd      [[buffer(6)]],
+                      constant uint&      n_kv    [[buffer(7)]],
                       uint2 tgp [[threadgroup_position_in_grid]],
                       uint tid  [[thread_index_in_threadgroup]],
                       uint sg   [[simdgroup_index_in_threadgroup]],
@@ -475,6 +481,8 @@ kernel void attention(device const float* q       [[buffer(0)]],
     threadgroup float red[RED_N];
     const uint h = tgp.x;
     const uint dim = n_heads * hd;
+    const uint kvd = n_kv * hd;
+    const uint kvo = (h / (n_heads / n_kv)) * hd;   // this head's offset in a cache row
     const uint n_pos = pos0 + tgp.y + 1u;
     q += (ulong)tgp.y * dim;
     out += (ulong)tgp.y * dim;
@@ -482,7 +490,7 @@ kernel void attention(device const float* q       [[buffer(0)]],
     device const float4* q4 = (device const float4*)(q + h * hd);
     float mx = -INFINITY;
     for (uint p = tid; p < n_pos; p += TG) {
-        device const half4* k4 = (device const half4*)(kc + (ulong)p * dim + h * hd);
+        device const half4* k4 = (device const half4*)(kc + (ulong)p * kvd + kvo);
         float d = 0.0f;
         for (uint i = 0; i < hd / 4u; i++) d += dot(q4[i], float4(k4[i]));
         d *= scale;
@@ -509,7 +517,7 @@ kernel void attention(device const float* q       [[buffer(0)]],
     const float inv = 1.0f / tot;
     for (uint d = tid; d < hd; d += TG) {
         float o = 0.0f;
-        for (uint p = 0; p < n_pos; p++) o += sc[p] * float(vc[(ulong)p * dim + h * hd + d]);
+        for (uint p = 0; p < n_pos; p++) o += sc[p] * float(vc[(ulong)p * kvd + kvo + d]);
         out[h * hd + d] = o * inv;
     }
 }
@@ -518,6 +526,13 @@ kernel void attention(device const float* q       [[buffer(0)]],
 kernel void silu_mul(device float* g [[buffer(0)]], device const float* u [[buffer(1)]],
                      constant uint& n [[buffer(2)]], uint i [[thread_position_in_grid]]) {
     if (i < n) { const float a = g[i]; g[i] = a / (1.0f + precise::exp(-a)) * u[i]; }
+}
+
+// y[t, i] += b[i]   (linear-layer bias, rows of length n)
+kernel void add_bias(device float* y [[buffer(0)]], device const float* b [[buffer(1)]],
+                     constant uint& n [[buffer(2)]], constant uint& total [[buffer(3)]],
+                     uint i [[thread_position_in_grid]]) {
+    if (i < total) y[i] += b[i % n];
 }
 
 // x += y

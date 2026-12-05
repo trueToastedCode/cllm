@@ -280,8 +280,8 @@ impl Llama {
             ops::matmul(g, c, &ly.wq, &a.xb, 0, &a.q, 0, n);
             ops::matmul(g, c, &ly.wk, &a.xb, 0, &a.k, 0, n);
             ops::matmul(g, c, &ly.wv, &a.xb, 0, &a.v, 0, n);
-            ops::rope_cache(g, c, &a.q, &a.k, &a.v, &self.kc[l], &self.vc[l], pos0, n, cf.n_heads, cf.hd, cf.theta);
-            ops::attention(g, c, &a.q, &self.kc[l], &self.vc[l], &a.att, pos0, n, cf.n_heads, cf.hd);
+            ops::rope_cache(g, c, &a.q, &a.k, &a.v, &self.kc[l], &self.vc[l], pos0, n, cf.n_heads, cf.n_heads, cf.hd, cf.theta);
+            ops::attention(g, c, &a.q, &self.kc[l], &self.vc[l], &a.att, pos0, n, cf.n_heads, cf.n_heads, cf.hd);
             ops::matmul(g, c, &ly.wo, &a.att, 0, &a.ao, 0, n);
             ops::add(g, c, &a.x, &a.ao, n * d);
             // feed-forward block (SwiGLU)

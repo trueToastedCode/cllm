@@ -13,12 +13,19 @@ pub fn argmax(v: &[f32]) -> u32 {
 pub struct Sampler {
     pub temp: f32,
     pub top_p: f32,
+    /// keep at most this many most likely tokens (0 = no limit)
+    pub top_k: usize,
     state: u64,
 }
 
 impl Sampler {
     pub fn new(temp: f32, top_p: f32, seed: u64) -> Self {
-        Self { temp, top_p, state: seed.max(1) }
+        Self { temp, top_p, top_k: 0, state: seed.max(1) }
+    }
+
+    pub fn with_top_k(mut self, k: usize) -> Self {
+        self.top_k = k;
+        self
     }
 
     fn rand(&mut self) -> f32 {
@@ -45,6 +52,10 @@ impl Sampler {
                 cut = i + 1;
                 break;
             }
+        }
+        if self.top_k > 0 && cut > self.top_k {
+            cut = self.top_k;
+            cum = p[..cut].iter().map(|x| x.0 / z).sum();
         }
         let r = self.rand() * cum;
         let mut acc = 0.0;

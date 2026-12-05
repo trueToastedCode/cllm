@@ -1,0 +1,13 @@
+[package]
+name = "cllm-qwen2"
+description = "Qwen2 / Qwen2.5 inference program built on the cllm framework"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "cllm-qwen2"
+path = "src/main.rs"
+
+[dependencies]
+cllm = { path = "../../crates/cllm" }
+serde_json.workspace = true

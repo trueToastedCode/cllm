@@ -6,13 +6,14 @@
 //! - [`gpu`]: a thin Metal layer (device capabilities, buffers, pipelines, command recording)
 //! - [`mem`]: memory planner (what goes into GPU memory vs the device budget)
 //! - [`ops`]: GPU operations (compressed mat×vec, norms, RoPE, attention, …) built on Metal kernels
-//! - [`tokenizer`], [`sampler`]: text in / text out
+//! - [`tokenizer`] (SentencePiece, LLaMA 1/2), [`bpe`] (byte-level BPE, Qwen2 ...), [`sampler`]: text in / text out
 //! - [`cpu`]: slow reference implementations used to test the GPU kernels
 //! - [`bench`]: measurement helpers and the results log
 //!
 //! A model program (e.g. `models/llama`) wires these together in the order its architecture needs.
 
 pub mod bench;
+pub mod bpe;
 pub mod cpu;
 pub mod format;
 pub mod gpu;

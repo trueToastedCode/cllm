@@ -288,30 +288,45 @@ pub fn rmsnorm(g: &Gpu, c: &mut Cmd, x: &Buf, x_off: usize, w: &Weight, y: &Buf,
 }
 
 /// RoPE on q (in place) and k for tokens at positions pos0.., then write k, v into the KV cache.
+/// q has `n_heads` heads; k, v and the cache have `n_kv` heads (grouped-query attention;
+/// n_kv == n_heads for plain multi-head attention). Cache rows are n_kv * hd halves.
 #[allow(clippy::too_many_arguments)]
-pub fn rope_cache(g: &Gpu, c: &mut Cmd, q: &Buf, k: &Buf, v: &Buf, kc: &Buf, vc: &Buf, pos0: usize, n_tok: usize, n_heads: usize, hd: usize, theta: f32) {
+pub fn rope_cache(g: &Gpu, c: &mut Cmd, q: &Buf, k: &Buf, v: &Buf, kc: &Buf, vc: &Buf, pos0: usize, n_tok: usize, n_heads: usize, n_kv: usize, hd: usize, theta: f32) {
+    assert!(n_kv >= 1 && n_heads % n_kv == 0, "n_heads {n_heads} must be a multiple of n_kv {n_kv}");
     let n = n_tok * n_heads * hd / 2;
     c.dispatch(
         g.pipe("rope_cache"),
         &[
             Arg::Buf(q, 0), Arg::Buf(k, 0), Arg::Buf(v, 0), Arg::Buf(kc, 0), Arg::Buf(vc, 0),
             Arg::U32(pos0 as u32), Arg::U32(n_heads as u32), Arg::U32(hd as u32), Arg::F32(theta), Arg::U32(n_tok as u32),
+            Arg::U32(n_kv as u32),
         ],
         [cdiv(n, TG), 1, 1],
         [TG, 1, 1],
     );
 }
 
-/// Causal attention for tokens at positions pos0..pos0+n_tok over the KV cache.
+/// Causal attention for tokens at positions pos0..pos0+n_tok over the KV cache (`n_kv` cache heads).
 #[allow(clippy::too_many_arguments)]
-pub fn attention(g: &Gpu, c: &mut Cmd, q: &Buf, kc: &Buf, vc: &Buf, out: &Buf, pos0: usize, n_tok: usize, n_heads: usize, hd: usize) {
+pub fn attention(g: &Gpu, c: &mut Cmd, q: &Buf, kc: &Buf, vc: &Buf, out: &Buf, pos0: usize, n_tok: usize, n_heads: usize, n_kv: usize, hd: usize) {
     assert!(pos0 + n_tok <= MAX_CTX, "context {} > MAX_CTX {MAX_CTX}", pos0 + n_tok);
+    assert!(n_kv >= 1 && n_heads % n_kv == 0, "n_heads {n_heads} must be a multiple of n_kv {n_kv}");
     c.dispatch(
         g.pipe("attention"),
-        &[Arg::Buf(q, 0), Arg::Buf(kc, 0), Arg::Buf(vc, 0), Arg::Buf(out, 0), Arg::U32(pos0 as u32), Arg::U32(n_heads as u32), Arg::U32(hd as u32)],
+        &[
+            Arg::Buf(q, 0), Arg::Buf(kc, 0), Arg::Buf(vc, 0), Arg::Buf(out, 0), Arg::U32(pos0 as u32), Arg::U32(n_heads as u32), Arg::U32(hd as u32),
+            Arg::U32(n_kv as u32),
+        ],
         [n_heads, n_tok, 1],
         [TG, 1, 1],
     );
+}
+
+/// y[t, :] += b for n_tok rows of length n (linear-layer bias; `b` is a 1-D f32 weight).
+pub fn add_bias(g: &Gpu, c: &mut Cmd, y: &Buf, b: &Weight, n: usize, n_tok: usize) {
+    assert_eq!(b.shape().1, n, "bias length");
+    let total = n * n_tok;
+    c.dispatch(g.pipe("add_bias"), &[Arg::Buf(y, 0), Arg::Buf(b.buf(), 0), Arg::U32(n as u32), Arg::U32(total as u32)], [cdiv(total, TG), 1, 1], [TG, 1, 1]);
 }
 
 pub fn silu_mul(g: &Gpu, c: &mut Cmd, gate: &Buf, up: &Buf, n: usize) {

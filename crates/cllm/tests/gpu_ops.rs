@@ -205,42 +205,9 @@ fn norm_rope_attention_silu_match_cpu() {
         assert!(cpu::rel_err(&y.slice::<f32>()[t * dim..(t + 1) * dim], &want) < 1e-6, "rmsnorm row {t}");
     }
 
-    // rope + cache + attention: positions 0..ctx processed in uneven batches (1, 3, 5, ...)
-    let ctx = 37;
-    let (kc, vc) = (gpu.alloc(ctx * dim * 2), gpu.alloc(ctx * dim * 2));
-    let (qb, kb, vb, out) = (gpu.alloc(8 * dim * 4), gpu.alloc(8 * dim * 4), gpu.alloc(8 * dim * 4), gpu.alloc(8 * dim * 4));
-    let (mut keys, mut vals) = (Vec::new(), Vec::new());
-    let mut pos0 = 0;
-    let mut n = 1;
-    while pos0 < ctx {
-        let nt = n.min(ctx - pos0).min(8);
-        let (mut q, mut k, v) = (r.vec(nt * dim, 1.0), r.vec(nt * dim, 1.0), r.vec(nt * dim, 1.0));
-        qb.slice_mut::<f32>()[..nt * dim].copy_from_slice(&q);
-        kb.slice_mut::<f32>()[..nt * dim].copy_from_slice(&k);
-        vb.slice_mut::<f32>()[..nt * dim].copy_from_slice(&v);
-        let mut c = gpu.cmd();
-        ops::rope_cache(&gpu, &mut c, &qb, &kb, &vb, &kc, &vc, pos0, nt, n_heads, hd, 10000.0);
-        ops::attention(&gpu, &mut c, &qb, &kc, &vc, &out, pos0, nt, n_heads, hd);
-        c.finish();
-        for t in 0..nt {
-            let pos = pos0 + t;
-            let qs = &mut q[t * dim..(t + 1) * dim];
-            cpu::rope(qs, pos, n_heads, hd, 10000.0);
-            cpu::rope(&mut k[t * dim..(t + 1) * dim], pos, n_heads, hd, 10000.0);
-            assert!(cpu::rel_err(&qb.slice::<f32>()[t * dim..(t + 1) * dim], qs) < 1e-5, "rope q pos {pos}");
-            // the cache is half precision: compare against half-rounded k, v
-            keys.push(k[t * dim..(t + 1) * dim].iter().map(|&a| f16::from_f32(a).to_f32()).collect::<Vec<_>>());
-            vals.push(v[t * dim..(t + 1) * dim].iter().map(|&a| f16::from_f32(a).to_f32()).collect::<Vec<_>>());
-        }
-        for t in 0..nt {
-            // token t may only see positions <= pos0 + t (causal)
-            let want = cpu::attention(&q[t * dim..(t + 1) * dim], &keys[..pos0 + t + 1], &vals[..pos0 + t + 1], n_heads, hd);
-            let e = cpu::rel_err(&out.slice::<f32>()[t * dim..(t + 1) * dim], &want);
-            assert!(e < 1e-4, "attention pos {}: {e:e}", pos0 + t);
-        }
-        pos0 += nt;
-        n += 2;
-    }
+    // rope + cache + attention: multi-head (LLaMA) and grouped-query (Qwen2-style) layouts
+    rope_attention_case(&gpu, &mut r, 4, 4, 128);
+    rope_attention_case(&gpu, &mut r, 8, 2, 128);
 
     // silu_mul + add
     let (a, b) = (r.vec(1000, 2.0), r.vec(1000, 1.0));
@@ -249,4 +216,62 @@ fn norm_rope_attention_silu_match_cpu() {
     ops::silu_mul(&gpu, &mut c, &ab, &bb, 1000);
     c.finish();
     assert!(cpu::rel_err(ab.slice::<f32>(), &cpu::silu_mul(&a, &b)) < 1e-6, "silu_mul");
+}
+
+/// Positions 0..ctx processed in uneven batches (1, 3, 5, ...); q has n_heads heads, k/v n_kv.
+/// LLaMA-style theta for multi-head, Qwen2-style (1e6) for grouped-query.
+fn rope_attention_case(gpu: &Gpu, r: &mut Rng, n_heads: usize, n_kv: usize, hd: usize) {
+    let dim = n_heads * hd;
+    let theta = if n_kv == n_heads { 10000.0 } else { 1_000_000.0 };
+    let ctx = 37;
+    let kvd = n_kv * hd;
+    let (kc, vc) = (gpu.alloc(ctx * kvd * 2), gpu.alloc(ctx * kvd * 2));
+    let (qb, kb, vb, out) = (gpu.alloc(8 * dim * 4), gpu.alloc(8 * kvd * 4), gpu.alloc(8 * kvd * 4), gpu.alloc(8 * dim * 4));
+    let (mut keys, mut vals) = (Vec::new(), Vec::new());
+    let mut pos0 = 0;
+    let mut n = 1;
+    while pos0 < ctx {
+        let nt = n.min(ctx - pos0).min(8);
+        let (mut q, mut k, v) = (r.vec(nt * dim, 1.0), r.vec(nt * kvd, 1.0), r.vec(nt * kvd, 1.0));
+        qb.slice_mut::<f32>()[..nt * dim].copy_from_slice(&q);
+        kb.slice_mut::<f32>()[..nt * kvd].copy_from_slice(&k);
+        vb.slice_mut::<f32>()[..nt * kvd].copy_from_slice(&v);
+        let mut c = gpu.cmd();
+        ops::rope_cache(gpu, &mut c, &qb, &kb, &vb, &kc, &vc, pos0, nt, n_heads, n_kv, hd, theta);
+        ops::attention(gpu, &mut c, &qb, &kc, &vc, &out, pos0, nt, n_heads, n_kv, hd);
+        c.finish();
+        for t in 0..nt {
+            let pos = pos0 + t;
+            let qs = &mut q[t * dim..(t + 1) * dim];
+            cpu::rope(qs, pos, n_heads, hd, theta);
+            cpu::rope(&mut k[t * kvd..(t + 1) * kvd], pos, n_kv, hd, theta);
+            assert!(cpu::rel_err(&qb.slice::<f32>()[t * dim..(t + 1) * dim], qs) < 1e-5, "rope q heads {n_heads}/{n_kv} pos {pos}");
+            // the cache is half precision: compare against half-rounded k, v
+            keys.push(k[t * kvd..(t + 1) * kvd].iter().map(|&a| f16::from_f32(a).to_f32()).collect::<Vec<_>>());
+            vals.push(v[t * kvd..(t + 1) * kvd].iter().map(|&a| f16::from_f32(a).to_f32()).collect::<Vec<_>>());
+        }
+        for t in 0..nt {
+            // token t may only see positions <= pos0 + t (causal)
+            let want = cpu::attention_gqa(&q[t * dim..(t + 1) * dim], &keys[..pos0 + t + 1], &vals[..pos0 + t + 1], n_heads, n_kv, hd);
+            let e = cpu::rel_err(&out.slice::<f32>()[t * dim..(t + 1) * dim], &want);
+            assert!(e < 1e-4, "attention heads {n_heads}/{n_kv} pos {}: {e:e}", pos0 + t);
+        }
+        pos0 += nt;
+        n += 2;
+    }
+
+}
+
+#[test]
+fn add_bias_matches_cpu() {
+    let gpu = Gpu::new();
+    let mut r = Rng(29);
+    let (n, n_tok) = (300, 3);
+    let (y0, b) = (r.vec(n * n_tok, 1.0), r.vec(n, 1.0));
+    let (yb, bw) = (gpu.upload(&y0), Weight::from_f32(&gpu, &b));
+    let mut c = gpu.cmd();
+    ops::add_bias(&gpu, &mut c, &yb, &bw, n, n_tok);
+    c.finish();
+    let want: Vec<f32> = y0.iter().enumerate().map(|(i, &v)| v + b[i % n]).collect();
+    assert_eq!(yb.slice::<f32>(), &want[..]);
 }

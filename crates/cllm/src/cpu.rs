@@ -30,17 +30,24 @@ pub fn rope(v: &mut [f32], pos: usize, n_heads: usize, hd: usize, theta: f32) {
 
 /// Causal attention of one query over cached keys/values ([pos][n_heads*hd]).
 pub fn attention(q: &[f32], keys: &[Vec<f32>], vals: &[Vec<f32>], n_heads: usize, hd: usize) -> Vec<f32> {
+    attention_gqa(q, keys, vals, n_heads, n_heads, hd)
+}
+
+/// Grouped-query attention: q has n_heads heads, cached keys/values ([pos][n_kv*hd]) n_kv heads;
+/// q head h uses kv head h / (n_heads / n_kv).
+pub fn attention_gqa(q: &[f32], keys: &[Vec<f32>], vals: &[Vec<f32>], n_heads: usize, n_kv: usize, hd: usize) -> Vec<f32> {
     let mut out = vec![0f32; n_heads * hd];
     for h in 0..n_heads {
+        let kh = h / (n_heads / n_kv);
         let s: Vec<f64> = keys
             .iter()
-            .map(|k| (0..hd).map(|i| q[h * hd + i] as f64 * k[h * hd + i] as f64).sum::<f64>() / (hd as f64).sqrt())
+            .map(|k| (0..hd).map(|i| q[h * hd + i] as f64 * k[kh * hd + i] as f64).sum::<f64>() / (hd as f64).sqrt())
             .collect();
         let m = s.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
         let e: Vec<f64> = s.iter().map(|x| (x - m).exp()).collect();
         let z: f64 = e.iter().sum();
         for d in 0..hd {
-            out[h * hd + d] = (e.iter().zip(vals).map(|(p, v)| p * v[h * hd + d] as f64).sum::<f64>() / z) as f32;
+            out[h * hd + d] = (e.iter().zip(vals).map(|(p, v)| p * v[kh * hd + d] as f64).sum::<f64>() / z) as f32;
         }
     }
     out

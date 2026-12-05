@@ -1,6 +1,6 @@
-"""Reference logits from Hugging Face transformers' own LLaMA implementation (the 'proven thing').
+"""Reference logits from Hugging Face transformers' own LLaMA / Qwen2 implementation (the 'proven thing').
 
-We call transformers' LlamaDecoderLayer / LlamaRMSNorm / LlamaRotaryEmbedding modules directly,
+We call transformers' {Llama,Qwen2}DecoderLayer / RMSNorm / RotaryEmbedding modules directly,
 in float32 on the CPU, loading ONE layer's weights at a time (layer streaming). That way even the
 26 GB 13B model can be evaluated on a 16 GB Mac, and the math is transformers' — not ours.
 """
@@ -15,8 +15,22 @@ from transformers.models.llama import modeling_llama as ml
 from hf import Weights, load_config
 
 
-def make_config(cfg_json, n_layers):
-    c = LlamaConfig(
+class _Arch:
+    """transformers modules for one architecture: config class, decoder layer, norm, rotary."""
+
+    def __init__(self, model_type):
+        if model_type == "qwen2":
+            from transformers import Qwen2Config
+            from transformers.models.qwen2 import modeling_qwen2 as mq
+
+            self.Config, self.Layer, self.Norm, self.Rotary = Qwen2Config, mq.Qwen2DecoderLayer, mq.Qwen2RMSNorm, mq.Qwen2RotaryEmbedding
+        else:
+            self.Config, self.Layer, self.Norm, self.Rotary = LlamaConfig, ml.LlamaDecoderLayer, ml.LlamaRMSNorm, ml.LlamaRotaryEmbedding
+
+
+def make_config(cfg_json, n_layers, Config=LlamaConfig):
+    extra = {"use_sliding_window": False} if cfg_json.get("model_type") == "qwen2" else {}
+    c = Config(**extra,
         vocab_size=cfg_json["vocab_size"],
         hidden_size=cfg_json["hidden_size"],
         intermediate_size=cfg_json["intermediate_size"],
@@ -40,15 +54,16 @@ def reference_logits(hf_dir, ids, n_layers=None, log=print, weights=None, captur
     torch.set_num_threads(os.cpu_count() or 8)
     cj = load_config(hf_dir)
     L = cj["num_hidden_layers"] if n_layers is None else n_layers
-    cfg = make_config(cj, L)
+    A = _Arch(cj.get("model_type", "llama"))
+    cfg = make_config(cj, L, A.Config)
     W = weights if weights is not None else Weights(hf_dir)
     T = len(ids)
     t0 = time.time()
     h = W["model.embed_tokens.weight"][torch.tensor(ids)].float()[None]  # [1, T, D]
     pos = torch.arange(T)[None]
-    cos, sin = ml.LlamaRotaryEmbedding(config=cfg)(h, pos)
+    cos, sin = A.Rotary(config=cfg)(h, pos)
     mask = torch.full((T, T), float("-inf")).triu(1)[None, None]
-    layer = ml.LlamaDecoderLayer(cfg, layer_idx=0).float().eval()
+    layer = A.Layer(cfg, layer_idx=0).float().eval()
     keys = list(layer.state_dict().keys())
     cur = {"i": 0}
     if capture is not None:
@@ -67,7 +82,7 @@ def reference_logits(hf_dir, ids, n_layers=None, log=print, weights=None, captur
         h = out[0] if isinstance(out, tuple) else out
         if (i + 1) % 10 == 0 or i + 1 == L:
             log(f"  [reference] layer {i + 1}/{L}  {time.time() - t0:.0f}s")
-    norm = ml.LlamaRMSNorm(cfg.hidden_size, eps=cfg.rms_norm_eps)
+    norm = A.Norm(cfg.hidden_size, eps=cfg.rms_norm_eps)
     norm.weight.copy_(W["model.norm.weight"].float())
     head = W["lm_head.weight"] if "lm_head.weight" in W else W["model.embed_tokens.weight"]
     hn = norm(h)[0]
